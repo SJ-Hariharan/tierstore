@@ -1,0 +1,13 @@
+/target
+/.cargo-home
+/.agents
+/.claude
+.DS_Store
+/bench/bin
+/bench/demo
+/PROGRESS.md
+/docs/REPORT-2026-12-11.md
+real-config-*.sh
+
+__pycache__/
+.agents-*.log

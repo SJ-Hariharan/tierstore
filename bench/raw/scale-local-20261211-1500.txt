@@ -1,0 +1,3 @@
+test scale_gb_file_roundtrip ... {"archive_MBps":168.41413912001764,"archive_s":6.375603792,"bytes":1073741824,"evict_purge_s":7.613360041,"max_rss_after_ops":18284544,"max_rss_before_ops":15482880,"restore_MBps":682.7030544568153,"restore_s":1.572780167,"test":"scale_gb_file_roundtrip","write_s":1.82846775}
+test scale_many_small_files ... {"archive_files_per_s":70.84166742168884,"archive_s":141.159862041,"bytes":46068616,"evict_purge_s":192.258874667,"files":10000,"max_rss":27951104,"queue_s":4.904937458,"restore_files_per_s":109.69977821323927,"restore_s":91.157887125,"test":"scale_many_small_files"}
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 449.82s
