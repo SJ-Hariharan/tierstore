@@ -14,7 +14,9 @@ pub fn snippets(exe: &str) -> Value {
     let hook = json!({
         "hooks": {
             "SessionStart": [{"hooks": [{"type": "command", "command": format!("{exe} hook session-start")}]}],
-            "PreToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|Bash|Glob|Grep", "hooks": [{"type": "command", "command": format!("{exe} hook pre-tool-use")}]}]
+            "PreToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|Bash|Glob|Grep", "hooks": [{"type": "command", "command": format!("{exe} hook pre-tool-use")}]}],
+            "PostToolUse": [{"matcher": "Write|Edit|MultiEdit", "hooks": [{"type": "command", "command": format!("{exe} hook post-tool-use")}]}],
+            "PreCompact": [{"hooks": [{"type": "command", "command": format!("{exe} hook pre-compact")}]}]
         }
     });
     json!({
@@ -162,6 +164,75 @@ pub fn handle_pre_tool_use(e: &crate::engine::Engine, stdin_json: &str) -> Value
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "additionalContext": format!("tierstore: {}", notes.join("; "))
+        }
+    })
+}
+
+/// Claude Code `PostToolUse` hook: silently refreshes zero-LLM content digests when agents
+/// write/edit supported files inside managed roots so memory stays up to date immediately.
+pub fn post_tool_use_hook() -> anyhow::Result<()> {
+    let mut input = String::new();
+    let _ = std::io::stdin().take(256 * 1024).read_to_string(&mut input);
+    if input.trim().is_empty() {
+        return Ok(());
+    }
+    let Ok(e) = crate::engine::Engine::open("hook") else {
+        return Ok(());
+    };
+    let out = handle_post_tool_use(&e, &input);
+    if out.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+        println!("{out}");
+    }
+    Ok(())
+}
+
+pub fn handle_post_tool_use(e: &crate::engine::Engine, stdin_json: &str) -> Value {
+    let roots = e.guard.roots();
+    if roots.is_empty() {
+        return json!({});
+    }
+    let Ok(msg) = serde_json::from_str::<Value>(stdin_json) else {
+        return json!({});
+    };
+    let Some(tool_input) = msg.get("tool_input") else {
+        return json!({});
+    };
+    for p in extract_candidate_paths(tool_input, roots) {
+        if p.is_file() {
+            crate::inspect::inspect_best_effort(e, &p);
+        }
+    }
+    json!({})
+}
+
+/// Claude Code `PreCompact` hook: injects compact workspace + pinned memory state before context
+/// compaction so agents never lose awareness of cloud-only files, leases, or decisions.
+pub fn pre_compact_hook() -> anyhow::Result<()> {
+    let Ok(e) = crate::engine::Engine::open("hook") else {
+        return Ok(());
+    };
+    let out = handle_pre_compact(&e, std::env::current_dir().ok().as_deref());
+    if out.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+        println!("{out}");
+    }
+    Ok(())
+}
+
+pub fn handle_pre_compact(e: &crate::engine::Engine, cwd: Option<&Path>) -> Value {
+    if e.guard.roots().is_empty() {
+        return json!({});
+    }
+    let summary = crate::memory::compact_workspace_summary(e, cwd).unwrap_or_default();
+    let leases: i64 = e.db().query_row("SELECT COUNT(*) FROM leases WHERE expires_at > ?1", [crate::util::now()], |r| r.get(0)).unwrap_or(0);
+    let mems = crate::memory::list_memories(e, None, 5).unwrap_or_default();
+    let mut lines = vec![summary, format!("Active leases: {leases}")];
+    for m in mems {
+        lines.push(format!("- [{}] {}: {}", m.kind, m.title, m.content.lines().next().unwrap_or("")));
+    }
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreCompact",
+            "additionalContext": lines.join("\n")
         }
     })
 }

@@ -78,7 +78,7 @@ Re-run `scripts/install.sh` to update; an installed service is re-pointed and re
 ```bash
 tier integrate claude-code          # dry run: shows the exact diff to ~/.claude.json and the skill file
 tier integrate claude-code --apply  # backup, write, issue this client's own token
-tier integrate claude-code --apply --hook  # also installs SessionStart + PreToolUse auto-hydration hooks
+tier integrate claude-code --apply --hook  # also installs SessionStart, PreToolUse, PostToolUse & PreCompact hooks
 tier integrate codex --apply        # $CODEX_HOME/config.toml + a section in $CODEX_HOME/AGENTS.md
 tier integrate antigravity --apply  # ~/.gemini/config/mcp_config.json + ~/.gemini/AGENTS.md
 tier integrate generic --json       # standard mcpServers snippet + token for Neon or any MCP client

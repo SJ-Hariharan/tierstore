@@ -276,12 +276,27 @@ pub fn cold_candidates(e: &Engine, limit: usize) -> Result<Vec<ColdCandidate>> {
 
 /// Bytes waiting in quarantine (on one volume, or everywhere): already scheduled to be freed.
 pub fn pending_purge_bytes(e: &Engine, dev: Option<u64>) -> Result<u64> {
+    let db = e.db();
     let a: i64 =
-        e.db().query_row("SELECT COALESCE(SUM(size),0) FROM artifacts WHERE state='quarantined' AND (?1 IS NULL OR dev=?1)", [dev.map(|d| d as i64)], |r| {
+        db.query_row("SELECT COALESCE(SUM(size),0) FROM artifacts WHERE state='quarantined' AND (?1 IS NULL OR dev=?1)", [dev.map(|d| d as i64)], |r| {
             r.get(0)
         })?;
-    let c: i64 = e.db().query_row("SELECT COALESCE(SUM(size),0) FROM cleanups WHERE state='quarantined'", [], |r| r.get(0))?;
-    Ok((a + if dev.is_none() { c } else { 0 }) as u64)
+    let c: u64 = match dev {
+        None => db.query_row("SELECT COALESCE(SUM(size),0) FROM cleanups WHERE state='quarantined'", [], |r| r.get::<_, i64>(0))?.max(0) as u64,
+        Some(target_dev) => {
+            let mut st = db.prepare("SELECT quarantine_path, size FROM cleanups WHERE state='quarantined'")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut sum = 0u64;
+            for r in rows {
+                let (qp, sz) = r?;
+                if std::fs::symlink_metadata(&qp).map(|m| m.dev() == target_dev).unwrap_or(false) {
+                    sum = sum.saturating_add(sz.max(0) as u64);
+                }
+            }
+            sum
+        }
+    };
+    Ok((a.max(0) as u64).saturating_add(c))
 }
 
 /// Local footprint of the managed roots against `budgets.max_managed_bytes`.
@@ -298,21 +313,30 @@ pub struct ManagedBudget {
     pub measured_at: i64,
 }
 
-/// Walking the roots is not free: the measurement is cached for `max_age` seconds.
+/// Uses the SQLite scan index + quarantine totals (`<1 ms`), falling back to `dir_usage` only if
+/// no files have been scanned yet.
 pub fn managed_budget(e: &Engine, max_age: i64) -> Result<ManagedBudget> {
     let t = now();
-    let cached: Option<(u64, i64)> = crate::db::kv_get(&e.db(), "managed_usage")?
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| Some((v["used"].as_u64()?, v["at"].as_i64()?)));
-    let (used, at) = match cached {
-        Some((u, at)) if t - at <= max_age => (u, at),
-        _ => {
-            let u: u64 = e.guard.roots().iter().map(|r| fsutil::dir_usage(r).1).sum();
-            crate::db::kv_set(&e.db(), "managed_usage", &serde_json::json!({"used": u, "at": t}).to_string())?;
-            (u, t)
+    let pending = pending_purge_bytes(e, None)?;
+    let (file_cnt, db_alloc): (i64, i64) = {
+        let db = e.db();
+        db.query_row("SELECT COUNT(*), COALESCE(SUM(alloc_size),0) FROM files", [], |r| Ok((r.get(0)?, r.get(1)?)))?
+    };
+    let (used, at) = if file_cnt > 0 {
+        ((db_alloc.max(0) as u64).saturating_add(pending), t)
+    } else {
+        let cached: Option<(u64, i64)> = crate::db::kv_get(&e.db(), "managed_usage")?
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| Some((v["used"].as_u64()?, v["at"].as_i64()?)));
+        match cached {
+            Some((u, at)) if t - at <= max_age => (u, at),
+            _ => {
+                let u: u64 = e.guard.roots().iter().map(|r| fsutil::dir_usage(r).1).sum();
+                crate::db::kv_set(&e.db(), "managed_usage", &serde_json::json!({"used": u, "at": t}).to_string())?;
+                (u, t)
+            }
         }
     };
-    let pending = pending_purge_bytes(e, None)?;
     let max = e.cfg.budgets.max_managed_bytes;
     let band = e.cfg.budgets.hysteresis_bytes.min(max / 10);
     Ok(ManagedBudget {

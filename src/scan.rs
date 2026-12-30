@@ -193,7 +193,7 @@ pub fn scan_root(e: &Engine, root: &Path) -> Result<ScanStats> {
             let class = classify::classify_file(&path, m.size(), m.mtime(), m.ctime(), m.nlink(), &ctx);
             if matches!(
                 path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
-                "gguf" | "safetensors" | "csv" | "tsv" | "jsonl" | "ndjson" | "parquet" | "md"
+                "gguf" | "safetensors" | "npy" | "npz" | "csv" | "tsv" | "jsonl" | "ndjson" | "parquet" | "md"
             ) {
                 crate::inspect::inspect_best_effort(e, &path);
             }

@@ -144,6 +144,22 @@ fn add_claude_hook(before: &str, exe: &str) -> Result<String> {
         ptu_arr.push(json!({"matcher": "Read|Edit|Write|MultiEdit|Bash|Glob|Grep", "hooks": [{"type": "command", "command": ptu_cmd}]}));
     }
 
+    let post_arr = hooks.entry("PostToolUse").or_insert_with(|| json!([])).as_array_mut().context("hooks.PostToolUse must be an array")?;
+    let post_cmd = format!("{exe} hook post-tool-use");
+    let has_post =
+        post_arr.iter().any(|entry| entry["hooks"].as_array().map(|hs| hs.iter().any(|h| h["command"].as_str() == Some(post_cmd.as_str()))).unwrap_or(false));
+    if !has_post {
+        post_arr.push(json!({"matcher": "Write|Edit|MultiEdit", "hooks": [{"type": "command", "command": post_cmd}]}));
+    }
+
+    let pc_arr = hooks.entry("PreCompact").or_insert_with(|| json!([])).as_array_mut().context("hooks.PreCompact must be an array")?;
+    let pc_cmd = format!("{exe} hook pre-compact");
+    let has_pc =
+        pc_arr.iter().any(|entry| entry["hooks"].as_array().map(|hs| hs.iter().any(|h| h["command"].as_str() == Some(pc_cmd.as_str()))).unwrap_or(false));
+    if !has_pc {
+        pc_arr.push(json!({"hooks": [{"type": "command", "command": pc_cmd}]}));
+    }
+
     Ok(serde_json::to_string_pretty(&root)? + "\n")
 }
 
@@ -154,10 +170,24 @@ fn remove_claude_hook(before: &str, exe: &str) -> Result<String> {
     let mut root: Value = serde_json::from_str(before).context("~/.claude/settings.json is not valid JSON")?;
     let ss_cmd = format!("{exe} hook session-start");
     let ptu_cmd = format!("{exe} hook pre-tool-use");
+    let post_cmd = format!("{exe} hook post-tool-use");
+    let pc_cmd = format!("{exe} hook pre-compact");
     let is_ours = |h: &Value| {
-        h["command"].as_str().map(|c| c == ss_cmd || c == ptu_cmd || c.ends_with(" hook session-start") || c.ends_with(" hook pre-tool-use")).unwrap_or(false)
+        h["command"]
+            .as_str()
+            .map(|c| {
+                c == ss_cmd
+                    || c == ptu_cmd
+                    || c == post_cmd
+                    || c == pc_cmd
+                    || c.ends_with(" hook session-start")
+                    || c.ends_with(" hook pre-tool-use")
+                    || c.ends_with(" hook post-tool-use")
+                    || c.ends_with(" hook pre-compact")
+            })
+            .unwrap_or(false)
     };
-    for hook_name in ["SessionStart", "PreToolUse"] {
+    for hook_name in ["SessionStart", "PreToolUse", "PostToolUse", "PreCompact"] {
         if let Some(arr) = root.get_mut("hooks").and_then(|h| h.get_mut(hook_name)).and_then(|s| s.as_array_mut()) {
             for entry in arr.iter_mut() {
                 if let Some(hs) = entry.get_mut("hooks").and_then(|x| x.as_array_mut()) {

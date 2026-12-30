@@ -480,7 +480,10 @@ fn live_gdrive_v2_benchmark() {
         let mut st = db
             .prepare("SELECT a.name, o.size, o.compression, o.stored_size, o.verify_method FROM artifacts a JOIN objects o ON a.content_id=o.content_id ORDER BY a.name")
             .unwrap();
-        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?))).unwrap() {
+        for row in st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)))
+            .unwrap()
+        {
             let (n, sz, c, ssz, m) = row.unwrap();
             eprintln!("obj name={n} raw={sz} compression={c} stored={ssz} verify={m}");
         }

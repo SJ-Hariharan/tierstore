@@ -103,6 +103,8 @@ pub fn run(opts: Options) -> Result<()> {
             }
         });
     }
+    // Release the startup Arc so config reloads drop the old Engine (and any legacy rclone rcd) immediately.
+    drop(e);
     while !STOP.load(Ordering::Relaxed) {
         sleep_interruptible(Duration::from_secs(30));
         if STOP.load(Ordering::Relaxed) {

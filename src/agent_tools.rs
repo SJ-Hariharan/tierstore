@@ -204,13 +204,28 @@ pub fn call(e: &Arc<Engine>, ident: &Identity, leases: &Arc<Mutex<Vec<String>>>,
             let tags = str_arr(a, "tags")?;
             let mem_paths = str_arr(a, "paths")?;
             let pinned = a.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
-            let entry =
-                crate::memory::remember(e, crate::memory::RememberInput { kind, title, content, project: proj, tags: &tags, paths: &mem_paths, pinned })?;
+            let supersedes = s(a, "supersedes");
+            let related_ids = str_arr(a, "related_ids")?;
+            let entry = crate::memory::remember(
+                e,
+                crate::memory::RememberInput {
+                    kind,
+                    title,
+                    content,
+                    project: proj,
+                    tags: &tags,
+                    paths: &mem_paths,
+                    pinned,
+                    supersedes,
+                    related_ids: &related_ids,
+                },
+            )?;
             serde_json::to_value(entry)?
         }
         "recall" => {
             let q = s(a, "query").context("query required")?;
-            let hits = crate::memory::recall(e, q, s(a, "project"), s(a, "entity_type"), limit)?;
+            let inc_sup = a.get("include_superseded").and_then(|v| v.as_bool()).unwrap_or(false);
+            let hits = crate::memory::recall_opts(e, q, s(a, "project"), s(a, "entity_type"), limit, inc_sup)?;
             json!({"query": q, "hits": hits})
         }
         "forget" => {

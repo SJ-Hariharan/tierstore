@@ -670,14 +670,21 @@ pub fn process_upload(e: &Engine, transfer_id: &str, ctl: &Ctl) -> Result<()> {
                 if comp_tmp.exists() {
                     let _ = std::fs::remove_file(&comp_tmp);
                 }
-                put_res?;
+                let put_stat = put_res?;
                 crate::failpoint::hit("upload.after_staging_put")?;
                 let after = fsutil::regular_file_id(&src).ok();
                 if !after.map(|x| x.same_content_identity(&a.identity())).unwrap_or(false) {
                     let _ = b.delete(&skey);
                     return Err(source_changed(e, &aid, transfer_id, "file changed during upload"));
                 }
-                let verify_res = if comp_kind == "zstd" {
+                // Skip redundant staging `stat` when the upload response already carries a verified server MD5.
+                let inline_ok = b.caps().server_md5
+                    && !e.cfg.backend.always_readback
+                    && put_stat.size == stored_sz
+                    && put_stat.md5.as_deref().map(|m| m.eq_ignore_ascii_case(stored_md5)) == Some(true);
+                let verify_res = if inline_ok {
+                    Ok(if comp_kind == "zstd" { "provider_md5_zstd" } else { "provider_md5" })
+                } else if comp_kind == "zstd" {
                     verify_zstd_remote(&*b, &skey, &a.content_id, stored_md5, stored_sz, a.size, e.cfg.backend.always_readback, ctl.cancel)
                 } else {
                     verify_remote(&*b, &skey, &a.content_id, &a.md5, a.size, e.cfg.backend.always_readback, ctl.cancel)
@@ -1362,6 +1369,41 @@ pub struct ReclaimItem {
 
 /// (id, path, quarantine_path, size, quarantined_at)
 type QuarantineRow = (String, String, Option<String>, i64, Option<i64>);
+
+/// Fast SQLite-only quarantine summary (`<1 ms`, zero recursive directory walks).
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct QuarantineSummary {
+    pub items: usize,
+    pub alloc_bytes: u64,
+    pub purgeable_now_bytes: u64,
+    pub next_purgeable_at: Option<i64>,
+}
+
+pub fn quarantine_summary_fast(e: &Engine) -> Result<QuarantineSummary> {
+    let grace = e.cfg.archive.quarantine_hours as i64 * 3600;
+    let t = now();
+    let db = e.db();
+    let mut s = QuarantineSummary::default();
+    let mut st = db.prepare(
+        "SELECT size, COALESCE(quarantined_at, updated_at) FROM artifacts WHERE state='quarantined'
+         UNION ALL
+         SELECT size, created_at FROM cleanups WHERE state='quarantined'",
+    )?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+    for r in rows {
+        let (sz, qa) = r?;
+        let sz = sz.max(0) as u64;
+        let p_at = qa + grace;
+        s.items += 1;
+        s.alloc_bytes = s.alloc_bytes.saturating_add(sz);
+        if p_at <= t {
+            s.purgeable_now_bytes = s.purgeable_now_bytes.saturating_add(sz);
+        } else {
+            s.next_purgeable_at = Some(s.next_purgeable_at.map_or(p_at, |cur| cur.min(p_at)));
+        }
+    }
+    Ok(s)
+}
 
 /// Everything currently in quarantine (taking disk space) with when it becomes purgeable.
 pub fn reclaim_candidates(e: &Engine) -> Result<Vec<ReclaimItem>> {

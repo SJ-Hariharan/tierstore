@@ -124,12 +124,12 @@ pub fn status_json(e: &Engine) -> Result<Value> {
     let still_local: i64 = db.query_row("SELECT COALESCE(SUM(size),0) FROM artifacts WHERE state IN ('archived','restored')", [], |r| r.get(0))?;
     let reclaimed: i64 = db.query_row("SELECT COALESCE(SUM(reclaimed_bytes),0) FROM savings", [], |r| r.get(0))?;
     drop(db);
-    let q = crate::archive::reclaim_candidates(e)?;
+    let q = crate::archive::quarantine_summary_fast(e)?;
     let quarantine = json!({
-        "items": q.len(),
-        "alloc_bytes": q.iter().map(|i| i.alloc_bytes).sum::<u64>(),
-        "purgeable_now_bytes": q.iter().filter(|i| i.purgeable_now).map(|i| i.alloc_bytes).sum::<u64>(),
-        "next_purgeable_at": q.iter().filter(|i| !i.purgeable_now).map(|i| i.purgeable_at).min(),
+        "items": q.items,
+        "alloc_bytes": q.alloc_bytes,
+        "purgeable_now_bytes": q.purgeable_now_bytes,
+        "next_purgeable_at": q.next_purgeable_at,
         "grace_hours": e.cfg.archive.quarantine_hours,
     });
     let budgets = budgets_json(e)?;
@@ -140,7 +140,6 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "budgets": budgets,
         "alerts": alerts,
         "cloud_blocked": cloud_blocked,
-        "budgets": budgets,
         "managed": {"roots": roots, "files": files, "logical_bytes": logical, "alloc_bytes": alloc},
         "archive": {"artifacts": arts, "verified_bytes": verified, "evicted_bytes": evicted, "quarantined_bytes": quarantined, "upload_bytes_avoided_by_dedup": dedup_saved},
         // The three stages of space recovery, kept separate so nothing is reported freed early:

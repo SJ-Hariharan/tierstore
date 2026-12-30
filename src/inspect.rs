@@ -101,20 +101,25 @@ pub fn inspect_file(path: &Path) -> Result<Option<DigestRecord>> {
     let res = match ext.as_str() {
         "gguf" => inspect_gguf(path, size).ok().flatten(),
         "safetensors" => inspect_safetensors(path, size).ok().flatten(),
+        "npy" => inspect_npy(path, size).ok().flatten(),
+        "npz" => inspect_npz(path, size).ok().flatten(),
         "csv" => inspect_delimited(path, size, b',', "csv").ok().flatten(),
         "tsv" => inspect_delimited(path, size, b'\t', "tsv").ok().flatten(),
         "jsonl" | "ndjson" => inspect_jsonl(path, size).ok().flatten(),
         "parquet" => inspect_parquet(path, size).ok().flatten(),
         "md" | "markdown" | "txt" | "rst" => inspect_text_doc(path, size).ok().flatten(),
         _ => {
-            if size >= 4 {
-                let mut magic = [0u8; 4];
+            if size >= 6 {
+                let mut magic = [0u8; 6];
                 if File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() {
-                    if &magic == b"GGUF" {
+                    if &magic[..4] == b"GGUF" {
                         return inspect_gguf(path, size);
                     }
-                    if &magic == b"PAR1" {
+                    if &magic[..4] == b"PAR1" {
                         return inspect_parquet(path, size);
+                    }
+                    if &magic == b"\x93NUMPY" {
+                        return inspect_npy(path, size);
                     }
                 }
             }
@@ -449,6 +454,106 @@ fn inspect_text_doc(path: &Path, size: u64) -> Result<Option<DigestRecord>> {
         metadata: json!({"format": "text", "size": size}),
         updated_at: 0,
     }))
+}
+
+fn inspect_npy(path: &Path, size: u64) -> Result<Option<DigestRecord>> {
+    let mut f = File::open(path)?;
+    let mut prefix = [0u8; 8];
+    if f.read_exact(&mut prefix).is_err() || &prefix[..6] != b"\x93NUMPY" {
+        return Ok(None);
+    }
+    let major = prefix[6];
+    let hdr_len = if major == 1 {
+        let mut b = [0u8; 2];
+        f.read_exact(&mut b)?;
+        u16::from_le_bytes(b) as usize
+    } else {
+        let mut b = [0u8; 4];
+        f.read_exact(&mut b)?;
+        u32::from_le_bytes(b) as usize
+    };
+    if hdr_len == 0 || hdr_len > 64 * 1024 {
+        return Ok(None);
+    }
+    let mut hbuf = vec![0u8; hdr_len];
+    f.read_exact(&mut hbuf)?;
+    let header = String::from_utf8_lossy(&hbuf);
+    let dtype = extract_py_str(&header, "descr").unwrap_or_else(|| "unknown".into());
+    let shape = extract_py_tuple(&header, "shape");
+    let elems: u64 = if shape.is_empty() { 1 } else { shape.iter().fold(1u64, |a, &b| a.saturating_mul(b)) };
+    let shape_s = format!("({})", shape.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(", "));
+    let summary = format!("NumPy array shape={shape_s}, dtype={dtype}, {} elems ({})", format_params(elems), crate::util::human_bytes(size));
+    Ok(Some(DigestRecord {
+        path: String::new(),
+        kind: "dataset_npy".into(),
+        project: None,
+        title: None,
+        summary,
+        metadata: json!({"format": "npy", "version": major, "dtype": dtype, "shape": shape, "elements": elems, "size": size}),
+        updated_at: 0,
+    }))
+}
+
+fn inspect_npz(path: &Path, size: u64) -> Result<Option<DigestRecord>> {
+    let f = File::open(path)?;
+    let mut buf = Vec::with_capacity(64 * 1024);
+    f.take((64 * 1024) as u64).read_to_end(&mut buf)?;
+    if buf.len() < 4 || &buf[..4] != b"PK\x03\x04" {
+        return Ok(None);
+    }
+    let mut names = Vec::<String>::new();
+    let mut i = 0usize;
+    while i + 30 <= buf.len() && names.len() < 20 {
+        if &buf[i..i + 4] == b"PK\x03\x04" {
+            let fn_len = u16::from_le_bytes([buf[i + 26], buf[i + 27]]) as usize;
+            let ex_len = u16::from_le_bytes([buf[i + 28], buf[i + 29]]) as usize;
+            let comp_sz = u32::from_le_bytes([buf[i + 18], buf[i + 19], buf[i + 20], buf[i + 21]]) as usize;
+            if i + 30 + fn_len <= buf.len() {
+                let nm = String::from_utf8_lossy(&buf[i + 30..i + 30 + fn_len]).to_string();
+                if nm.ends_with(".npy") {
+                    names.push(nm);
+                }
+            }
+            let step = 30usize.saturating_add(fn_len).saturating_add(ex_len).saturating_add(comp_sz);
+            if step == 0 || i + step >= buf.len() {
+                break;
+            }
+            i += step;
+        } else {
+            break;
+        }
+    }
+    let preview = if names.is_empty() { "archive".into() } else { names.join(", ") };
+    let summary = format!("NumPy NPZ archive ({}) arrays=[{preview}]", crate::util::human_bytes(size));
+    Ok(Some(DigestRecord {
+        path: String::new(),
+        kind: "dataset_npz".into(),
+        project: None,
+        title: None,
+        summary,
+        metadata: json!({"format": "npz", "arrays": names, "size": size}),
+        updated_at: 0,
+    }))
+}
+
+fn extract_py_str(s: &str, key: &str) -> Option<String> {
+    let needle = format!("'{key}'");
+    let pos = s.find(&needle)?;
+    let rest = s[pos + needle.len()..].trim_start().strip_prefix(':')?.trim_start();
+    let quote = rest.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+    let inner = &rest[1..];
+    let end = inner.find(quote)?;
+    Some(inner[..end].to_string())
+}
+
+fn extract_py_tuple(s: &str, key: &str) -> Vec<u64> {
+    let needle = format!("'{key}'");
+    let Some(pos) = s.find(&needle) else { return vec![] };
+    let rest = s[pos + needle.len()..].trim_start();
+    let Some(after_colon) = rest.strip_prefix(':').map(str::trim_start) else { return vec![] };
+    let Some(after_paren) = after_colon.strip_prefix('(') else { return vec![] };
+    let Some(end) = after_paren.find(')') else { return vec![] };
+    after_paren[..end].split(',').filter_map(|p| p.trim().parse::<u64>().ok()).collect()
 }
 
 fn read_head_string(path: &Path, max_bytes: usize) -> Result<String> {

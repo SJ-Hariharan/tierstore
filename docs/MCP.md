@@ -96,8 +96,8 @@ automation (`tier pause`) disables auto-approval.
 | `list_reproducibles` | read | `limit`?, `project`?, `state`? | List registered and auto-detected reproducible entries under managed roots. |
 | `regenerate_artifact` | read (`execute=true` requires `regenerate` + `mcp.allow_regenerate`; restoring inputs/quarantine also requires `mcp.allow_restore`) | `execute`?, `id_or_path`, `restore_inputs`?, `timeout_seconds`? | Dry-run (`execute=false`, strictly read-only) plan or safe non-shell regeneration from recorded `recipe_argv`, restoring quarantined outputs or cloud inputs first when permitted. |
 | `storage_history` | read | `actor`?, `limit`?, `op`?, `path`? | Filtered cross-agent audit journal of storage decisions and transfers. |
-| `remember` | annotate | `content`, `kind`?, `paths`?, `pinned`?, `project`?, `tags`?, `title` | Store a persistent cross-agent memory (fact, decision, note, lineage, preference) indexed with SQLite FTS5 BM25. |
-| `recall` | read | `entity_type`?, `limit`?, `project`?, `query` | Search memories, zero-LLM content digests (GGUF, Safetensors, CSV/JSONL/Parquet, Markdown, projects), archived cloud artifacts, and reproducible outputs using FTS5 BM25. |
+| `remember` | annotate | `content`, `kind`?, `paths`?, `pinned`?, `project`?, `related_ids`?, `supersedes`?, `tags`?, `title` | Store a persistent cross-agent memory (fact, decision, note, lineage, preference) indexed with hybrid FTS5 BM25 + trigram memory and optional graph links. |
+| `recall` | read | `entity_type`?, `include_superseded`?, `limit`?, `project`?, `query` | Hybrid RRF search (FTS5 BM25 + concept alias expansion + trigram subword matching) across memories, zero-LLM content digests (GGUF, Safetensors, NumPy npy/npz, CSV/JSONL/Parquet, Markdown, projects), archived cloud artifacts, and reproducible outputs. |
 | `forget` | annotate | `id` | Delete a stored episodic memory by id. |
 | `inspect_artifact` | read | `path`, `refresh`? | Return (or extract with zero LLM calls) a structured content digest for a model file, dataset, document, or project directory. |
 

@@ -13,10 +13,31 @@ use std::path::Path;
 use std::time::Duration;
 
 /// Schema version this binary writes. Equals `MIGRATIONS.len()`.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
-/// Ordered migrations: index 0 creates v1, index 1 upgrades v1 → v2, index 2 upgrades v2 → v3, index 3 upgrades v3 → v4.
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, V2, V3, V4];
+/// Ordered migrations: index 0 creates v1, …, index 4 upgrades v4 → v5.
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, V2, V3, V4, V5];
+
+/// v4 → v5: memory knowledge graph links, superseding chain, and FTS5 trigram index for hybrid RRF recall.
+const V5: &str = r#"
+ALTER TABLE memories ADD COLUMN superseded_by TEXT;
+
+CREATE TABLE IF NOT EXISTS memory_links (
+  from_id TEXT NOT NULL,
+  to_id TEXT NOT NULL,
+  relation TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(from_id, to_id, relation)
+);
+CREATE INDEX IF NOT EXISTS memory_links_to ON memory_links(to_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS search_trigram USING fts5(
+  entity_type UNINDEXED,
+  entity_id UNINDEXED,
+  text,
+  tokenize='trigram'
+);
+"#;
 
 /// v3 → v4: native Google Drive node cache, compression/FastCDC chunking metadata, resumable
 /// upload URIs, zero-LLM content digests, episodic agent memories, and unified FTS5 search index.

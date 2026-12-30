@@ -30,8 +30,8 @@ tierstore (lib)
  ├─ hash        single-pass BLAKE3 (content id) + MD5 (Drive-native checksum)
  ├─ compress    smart Zstd compression (magic bytes + 64 KiB trial, keeps <92% ratio)
  ├─ chunks      FastCDC v2020 content-defined chunking (1/4/8 MiB) & cross-file dedup
- ├─ inspect     zero-LLM content digests (GGUF, Safetensors, CSV/TSV/JSONL/Parquet, MD, projects)
- ├─ memory      unified SQLite FTS5 BM25 memory + digests + artifacts + reproducibles + MEMORY.md
+ ├─ inspect     zero-LLM content digests (GGUF, Safetensors, NumPy npy/npz, CSV/TSV/JSONL/Parquet, MD, projects)
+ ├─ memory      hybrid RRF memory (FTS5 BM25 + concept aliases + trigram) + graph links + MEMORY.md
  ├─ backend     Backend trait; GDriveBackend (native Drive API v3); LocalBackend; legacy rclone
  ├─ archive     archive state machine, verification, manifests (v1/v2), eviction, quarantine
  ├─ restore     verified, atomic, no-clobber restore; single-flight across processes

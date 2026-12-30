@@ -10,7 +10,7 @@ use tierstore::backend;
 use tierstore::config::BackendConfig;
 use tierstore::engine::Engine;
 use tierstore::inspect;
-use tierstore::integrations::handle_pre_tool_use;
+use tierstore::integrations::{handle_post_tool_use, handle_pre_compact, handle_pre_tool_use};
 use tierstore::mcp::Session;
 use tierstore::memory::{self, RememberInput};
 use tierstore::policy;
@@ -116,6 +116,8 @@ fn digests_and_fts5_memory_and_mcp_resources() {
             tags: &["quant".into(), "benchmark".into()],
             paths: &[gguf.to_string_lossy().into()],
             pinned: true,
+            supersedes: None,
+            related_ids: &[],
         },
     )
     .unwrap();
@@ -257,4 +259,114 @@ fn pre_tool_use_auto_hydration_and_auto_presets() {
     assert!(target.exists(), "PreToolUse should auto-hydrate quarantined file");
     assert!(out["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("auto-hydrated"));
     assert_eq!(std::fs::read(&target).unwrap(), data.as_bytes());
+}
+
+fn write_npy(p: &Path) {
+    let mut dict = b"{'descr': '<f4', 'fortran_order': False, 'shape': (100, 256, 256), }".to_vec();
+    let pad = 64 - ((10 + dict.len() + 1) % 64);
+    dict.extend(std::iter::repeat_n(b' ', pad));
+    dict.push(b'\n');
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"\x93NUMPY");
+    buf.push(1);
+    buf.push(0);
+    buf.extend_from_slice(&(dict.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&dict);
+    buf.extend_from_slice(&[0u8; 64]);
+    std::fs::write(p, &buf).unwrap();
+}
+
+#[test]
+fn v25_npy_digest_hybrid_rrf_graph_hooks_and_fast_quarantine() {
+    use std::os::unix::fs::MetadataExt;
+    let (_tmp, _data, root, e) = setup_env();
+    let proj = root.join("mri-proj");
+    std::fs::create_dir_all(&proj).unwrap();
+
+    // 1. NumPy .npy digest + PostToolUse auto-indexing hook
+    let npy = proj.join("bdneuro_images_256.npy");
+    write_npy(&npy);
+    let _ = handle_post_tool_use(&e, &json!({"tool_name": "Write", "tool_input": {"file_path": npy.to_string_lossy()}}).to_string());
+    let dig = inspect::get_digest(&e, &npy).unwrap().expect("PostToolUse should index .npy");
+    assert_eq!(dig.kind, "dataset_npy");
+    assert!(dig.summary.contains("(100, 256, 256)"));
+    assert!(dig.summary.contains("<f4"));
+
+    // 2. Hybrid RRF: trigram subword match ("neuro_imag") + concept alias ("arrays")
+    let sub_hits = memory::recall(&e, "neuro_imag", None, None, 10).unwrap();
+    assert!(sub_hits.iter().any(|h| h.path.ends_with("bdneuro_images_256.npy")), "trigram subword should match: {sub_hits:?}");
+    let alias_hits = memory::recall(&e, "numpy", None, None, 10).unwrap();
+    assert!(alias_hits.iter().any(|h| h.path.ends_with("bdneuro_images_256.npy")));
+
+    // 3. Memory superseding + knowledge-graph links
+    let old_mem = memory::remember(
+        &e,
+        RememberInput {
+            kind: "decision",
+            title: "Old batch size",
+            content: "Use batch_size=16 for baseline training run",
+            project: Some(proj.to_str().unwrap()),
+            tags: &["train".into()],
+            paths: &[],
+            pinned: false,
+            supersedes: None,
+            related_ids: &[],
+        },
+    )
+    .unwrap();
+    let new_mem = memory::remember(
+        &e,
+        RememberInput {
+            kind: "decision",
+            title: "Updated batch size",
+            content: "Use batch_size=64 with gradient accumulation on M1",
+            project: Some(proj.to_str().unwrap()),
+            tags: &["train".into()],
+            paths: &[],
+            pinned: true,
+            supersedes: Some(&old_mem.id),
+            related_ids: &[],
+        },
+    )
+    .unwrap();
+    let h_active = memory::recall_opts(&e, "batch_size", None, Some("memory"), 10, false).unwrap();
+    assert!(h_active.iter().any(|h| h.entity_id == new_mem.id));
+    assert!(!h_active.iter().any(|h| h.entity_id == old_mem.id), "superseded memory should be hidden by default");
+    let link_arr = h_active.iter().find(|h| h.entity_id == new_mem.id).unwrap().meta["links"].as_array().unwrap();
+    assert!(link_arr.iter().any(|l| l["relation"] == "supersedes" && l["target_id"] == old_mem.id));
+    let h_all = memory::recall_opts(&e, "batch_size", None, Some("memory"), 10, true).unwrap();
+    assert!(h_all.iter().any(|h| h.entity_id == old_mem.id));
+
+    // 4. PreCompact hook preserves workspace + pinned memories
+    let pc = handle_pre_compact(&e, Some(&proj));
+    let ctx = pc["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(ctx.contains("Updated batch size"));
+    assert!(ctx.contains("Active leases:"));
+
+    // 5. Fast quarantine summary + per-volume pending_purge counts quarantined cleanups
+    let target_dir = proj.join("target");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::write(target_dir.join("out.bin"), vec![1u8; 65536]).unwrap();
+    std::fs::write(proj.join("Cargo.toml"), "[package]\nname=\"mri-proj\"\nversion=\"0.1.0\"\n").unwrap();
+    let _cid = archive::clean_dir(&e, &target_dir).unwrap();
+    let qs = archive::quarantine_summary_fast(&e).unwrap();
+    assert_eq!(qs.items, 1);
+    assert!(qs.alloc_bytes >= 65536);
+    let dev = std::fs::symlink_metadata(&root).unwrap().dev();
+    assert!(policy::pending_purge_bytes(&e, Some(dev)).unwrap() >= 65536);
+
+    // 6. Streaming FastCDC cumulative progress is monotonic and reaches full file size
+    let big = root.join("stream.bin");
+    let payload: Vec<u8> = (0..(10 * 1024 * 1024)).map(|i| ((i * 19 + i / 503) % 251) as u8).collect();
+    std::fs::write(&big, &payload).unwrap();
+    let b3 = blake3::hash(&payload).to_hex().to_string();
+    let stop = AtomicBool::new(false);
+    let seen = std::sync::Mutex::new(Vec::<u64>::new());
+    let prog = |n: u64| seen.lock().unwrap().push(n);
+    let ctl = backend::Ctl { progress: &prog, cancel: &stop, bwlimit_bps: 0 };
+    let (_refs, _stored) = tierstore::chunks::split_and_upload(&e, &big, &b3, false, &ctl).unwrap();
+    let vals = seen.into_inner().unwrap();
+    assert!(!vals.is_empty());
+    assert!(vals.windows(2).all(|w| w[1] >= w[0]), "progress must be monotonic: {vals:?}");
+    assert_eq!(*vals.last().unwrap(), payload.len() as u64);
 }

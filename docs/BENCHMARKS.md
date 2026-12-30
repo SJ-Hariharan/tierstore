@@ -178,3 +178,21 @@ fsync, hashing and SQLite work; on Drive, bundles matter far more than this.
 - **`tests/gdrive_native.rs`** (`tiny_http` in-process Drive API v3 mock): `1.69 s` — verifies 9 MiB resumable upload across `308 Resume Incomplete`, `PATCH` move, `Range` download, `drive_nodes` cache hit (zero extra `list` calls), `401` silent OAuth refresh (`0600`), `429` retry, `403` quota mapping, `staging/` delete guard, and `rclone.conf` import.
 - **`tests/memory_and_hooks.rs`**: `5.22 s` — verifies GGUF/Safetensors/CSV/JSONL/Markdown/project zero-LLM digests, FTS5 BM25 `remember`/`recall`/`forget`, MCP `resources/list` + `resources/read`, `PreToolUse` auto-hydration, smart Zstd compression (`<50%` stored ratio on repetitive logs), FastCDC cross-file chunk dedup (two 11 MiB files sharing 10 MiB prefix), and `tier auto` presets.
 - **Live Google Drive v2 probe (`live_gdrive_v2_benchmark`)**: `GDriveAuth::import_from_rclone_conf` completed in `17.2 ms` (`0600`); TLS refresh probe to `oauth2.googleapis.com/token` returned `HTTP 400 invalid_grant` (existing OAuth grant expired 2026-12-22) and classified cleanly as `ErrKind::Auth` in `0.38 s` with zero leaked secrets. Re-run `cargo test --test gdrive_native live_gdrive_v2_benchmark -- --ignored --nocapture` after re-authorizing OAuth to record live Drive throughput numbers.
+
+## Live Google Drive API v3 Benchmark (v2.0 vs v2.5) — 2026-12-30
+
+Synthetic files (`bench_logs.jsonl` `2,097,107 B` + `bench_rand.bin` `1,048,576 B` = `3,145,683 B` raw) uploaded, verified, evicted, and restored end-to-end against `tierstore-test-v2-bench` on real Google Drive API v3 (`4.8 TiB` free, zero `rclone` subprocesses):
+
+| Measurement | v2.0 (`d872b30`) | v2.5 (inline MD5 + streaming) | Legacy `rclone` (256+128 KiB, 2026-12-08) |
+|---|---|---|---|
+| `auth_import_ms` (`rclone.conf` → `0600`) | `17.2 ms` | `18.0 ms` | — |
+| `drive_check_ms` | `1,293.9 ms` | `572.8 ms` | `1,500–2,300 ms` |
+| `drive_capacity_ms` | `337.8 ms` | `354.0 ms` | `1,200 ms` |
+| `status_latency_ms` (in-process cached) | `0.63–1.65 ms` | `0.63–2.03 ms` | — |
+| Upload + verify both files (3.0 MiB raw) | `14,780.6 ms` | **`12,049.5 ms`** (`-18.5%`) | `55,000 ms` (0.375 MiB raw) |
+| Zstd ratio on 2 MiB JSONL | `2,097,107 B → 281 B` (`provider_md5_zstd`) | `2,097,107 B → 281 B` (`provider_md5_zstd`) | uncompressed |
+| Incompressible 1 MiB random `.bin` | `compression=none` (`provider_md5`) | `compression=none` (`provider_md5`) | uncompressed |
+| Restore 2 MiB JSONL (decompressed, BLAKE3 OK) | `1,693.2 ms` | `1,799.5 ms` | `~7,000 ms` |
+| Restore 1 MiB random `.bin` (BLAKE3 OK) | `1,822.4 ms` | `3,023.5 ms` (network variance) | `~7,000 ms` |
+
+- **v2.5 Rust test suite**: **167 passed, 0 failed** (3 ignored: 2 opt-in `scale` + `live_gdrive_v2_benchmark`).

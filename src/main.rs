@@ -373,10 +373,14 @@ enum Cmd {
         paths: Vec<PathBuf>,
         #[arg(long)]
         pinned: bool,
+        #[arg(long)]
+        supersedes: Option<String>,
+        #[arg(long = "relates-to")]
+        related_ids: Vec<String>,
         title: String,
         content: String,
     },
-    /// Search memories, content digests, cloud artifacts, and reproducibles (FTS5 BM25)
+    /// Search memories, content digests, cloud artifacts, and reproducibles (hybrid FTS5 BM25 + trigram RRF)
     Recall {
         query: String,
         #[arg(long)]
@@ -385,6 +389,8 @@ enum Cmd {
         entity_type: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[arg(long)]
+        include_superseded: bool,
     },
     /// Delete an episodic memory by id
     Forget {
@@ -656,6 +662,8 @@ enum PolicyOp {
 enum HookOp {
     SessionStart,
     PreToolUse,
+    PostToolUse,
+    PreCompact,
 }
 
 #[derive(Subcommand)]
@@ -728,6 +736,8 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Daemon { no_ui, port } => return tierstore::daemon::run(tierstore::daemon::Options { ui: !no_ui, ui_port: port }),
         Cmd::Hook { op: HookOp::SessionStart } => return tierstore::integrations::session_start_hook(),
         Cmd::Hook { op: HookOp::PreToolUse } => return tierstore::integrations::pre_tool_use_hook(),
+        Cmd::Hook { op: HookOp::PostToolUse } => return tierstore::integrations::post_tool_use_hook(),
+        Cmd::Hook { op: HookOp::PreCompact } => return tierstore::integrations::pre_compact_hook(),
         _ => {}
     }
     if let (Some(what), Some(agent)) = (person_only(&cli.cmd), tierstore::access::agent_shell()) {
@@ -1129,7 +1139,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Cmd::Remember { kind, project, tags, paths, pinned, title, content } => {
+        Cmd::Remember { kind, project, tags, paths, pinned, supersedes, related_ids, title, content } => {
             let proj_s = project.as_ref().map(|p| p.to_string_lossy().to_string());
             let path_ss: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
             let entry = tierstore::memory::remember(
@@ -1142,14 +1152,16 @@ fn run(cli: Cli) -> Result<()> {
                     tags: &tags,
                     paths: &path_ss,
                     pinned,
+                    supersedes: supersedes.as_deref(),
+                    related_ids: &related_ids,
                 },
             )?;
             let v = serde_json::to_value(&entry)?;
             out(j, &v, || println!("remembered [{}] {} ({})", entry.kind, entry.title, entry.id));
         }
-        Cmd::Recall { query, project, entity_type, limit } => {
+        Cmd::Recall { query, project, entity_type, limit, include_superseded } => {
             let proj_s = project.as_ref().map(|p| p.to_string_lossy().to_string());
-            let hits = tierstore::memory::recall(&e, &query, proj_s.as_deref(), entity_type.as_deref(), limit)?;
+            let hits = tierstore::memory::recall_opts(&e, &query, proj_s.as_deref(), entity_type.as_deref(), limit, include_superseded)?;
             let v = json!({"query": query, "hits": hits});
             out(j, &v, || {
                 if hits.is_empty() {
