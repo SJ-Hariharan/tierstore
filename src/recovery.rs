@@ -387,23 +387,41 @@ pub fn rebuild_from_remote(e: &Engine) -> Result<RebuildReport> {
         if m.artifact_id.len() != 32
             || !m.artifact_id.chars().all(|c| c.is_ascii_hexdigit())
             || m.content_id.len() != 64
-            || !crate::paths::valid_key(&m.object_key)
+            || (!m.chunks.is_empty() && m.object_key != "chunks")
+            || (m.chunks.is_empty() && !crate::paths::valid_key(&m.object_key))
         {
             rep.unreadable.push(format!("{k}: invalid manifest fields"));
             continue;
         }
         let known: Option<String> = e.db().query_row("SELECT id FROM artifacts WHERE id=?1", [&m.artifact_id], |r| r.get(0)).optional()?;
         // Object verification by stat (size + provider MD5 when available).
-        let ok = match b.stat(&m.object_key) {
-            Ok(Some(s)) => s.size == m.size && s.md5.as_deref().map(|x| x.eq_ignore_ascii_case(&m.md5)).unwrap_or(true),
-            _ => false,
+        let comp = m.compression.as_deref().unwrap_or(if !m.chunks.is_empty() { "chunked" } else { "none" });
+        let stored_sz = m.stored_size.unwrap_or(m.size);
+        let ok = if !m.chunks.is_empty() {
+            m.chunks.iter().all(|c| {
+                b.stat(&c.remote_key)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.size == c.stored_size && s.md5.as_deref().zip(c.md5.as_deref()).map(|(rm, em)| rm.eq_ignore_ascii_case(em)).unwrap_or(true))
+                    .unwrap_or(false)
+            })
+        } else if comp == "zstd" {
+            b.stat(&m.object_key).ok().flatten().map(|s| s.size == stored_sz).unwrap_or(false)
+        } else {
+            match b.stat(&m.object_key) {
+                Ok(Some(s)) => s.size == m.size && s.md5.as_deref().map(|x| x.eq_ignore_ascii_case(&m.md5)).unwrap_or(true),
+                _ => false,
+            }
         };
         if ok {
             rep.objects_verified += 1;
+            let chunks_json = (!m.chunks.is_empty()).then(|| serde_json::to_string(&m.chunks).unwrap_or_default());
+            let obj_md5 =
+                if comp == "zstd" { b.stat(&m.object_key).ok().flatten().and_then(|s| s.md5).unwrap_or_else(|| m.md5.clone()) } else { m.md5.clone() };
             e.db().execute(
-                "INSERT INTO objects(content_id,size,md5,backend,remote_key,verified_at,verify_method) VALUES(?1,?2,?3,?4,?5,?6,'manifest_stat')
+                "INSERT INTO objects(content_id,size,md5,backend,remote_key,verified_at,verify_method,compression,stored_size,chunks_json) VALUES(?1,?2,?3,?4,?5,?6,'manifest_stat',?7,?8,?9)
                  ON CONFLICT(content_id) DO NOTHING",
-                params![m.content_id, m.size as i64, m.md5, b.describe(), m.object_key, now()],
+                params![m.content_id, m.size as i64, obj_md5, b.describe(), m.object_key, now(), comp, stored_sz as i64, chunks_json],
             )?;
         } else {
             rep.objects_missing += 1;

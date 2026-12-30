@@ -137,6 +137,12 @@ pub struct Manifest {
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunks: Vec<crate::chunks::ChunkRef>,
 }
 
 #[derive(Debug, Serialize)]
@@ -309,25 +315,33 @@ pub fn verify_remote(b: &dyn Backend, key: &str, cid: &str, md5: &str, size: u64
     Ok("readback_blake3")
 }
 
-/// Where an artifact's bytes live remotely: its own object, or a range of a bundle object.
+/// Where an artifact's bytes live remotely: its own object (raw or zstd), chunked across
+/// content-defined chunks, or a range of a bundle object.
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteRef {
     pub key: String,
-    /// Content id, MD5 and size of the whole remote object (the bundle for a member).
+    /// Content id, MD5 and size of the whole remote object (the bundle for a member; stored/compressed
+    /// MD5 and size for a zstd single object).
     pub object_cid: String,
     pub object_md5: String,
     pub object_size: u64,
     /// For a bundle member: the bundle id and the member's byte offset inside the object.
     pub bundle_id: Option<String>,
     pub offset: Option<u64>,
-    /// The artifact's own content id and size (the range to read for a member).
+    /// The artifact's own content id and size (the range to read for a member; raw values for zstd/chunked).
     pub cid: String,
     pub size: u64,
+    /// "none" | "zstd" | "chunked"
+    pub compression: String,
+    pub chunks: Vec<crate::chunks::ChunkRef>,
 }
 
 impl RemoteRef {
     pub fn is_member(&self) -> bool {
         self.offset.is_some()
+    }
+    pub fn is_chunked(&self) -> bool {
+        !self.chunks.is_empty()
     }
 }
 
@@ -338,15 +352,30 @@ pub const OBJECT_CID_SQL: &str =
 
 pub fn remote_ref(conn: &Connection, a: &Artifact) -> Result<RemoteRef> {
     let Some(bid) = &a.bundle_id else {
+        type ObjRow = (String, String, Option<i64>, Option<String>, String);
+        let obj: Option<ObjRow> = conn
+            .query_row("SELECT remote_key, md5, stored_size, chunks_json, compression FROM objects WHERE content_id=?1", [&a.content_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()?;
+        let (key, obj_md5, obj_size, chunks, compression) = match obj {
+            Some((rk, md5, sz, cj, comp)) => {
+                let parsed: Vec<crate::chunks::ChunkRef> = cj.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                (rk, md5, sz.map(|x| x as u64).unwrap_or(a.size), parsed, comp)
+            }
+            None => (backend::object_key(&a.content_id), a.md5.clone(), a.size, vec![], "none".into()),
+        };
         return Ok(RemoteRef {
-            key: backend::object_key(&a.content_id),
+            key,
             object_cid: a.content_id.clone(),
-            object_md5: a.md5.clone(),
-            object_size: a.size,
+            object_md5: obj_md5,
+            object_size: obj_size,
             bundle_id: None,
             offset: None,
             cid: a.content_id.clone(),
             size: a.size,
+            compression,
+            chunks,
         });
     };
     let (cid, md5, size, st): (Option<String>, Option<String>, Option<i64>, String) = conn
@@ -367,13 +396,65 @@ pub fn remote_ref(conn: &Connection, a: &Artifact) -> Result<RemoteRef> {
         offset: Some(off),
         cid: a.content_id.clone(),
         size: a.size,
+        compression: "none".into(),
+        chunks: vec![],
     })
 }
 
-/// Verify the remote copy of one artifact. A whole object as in `verify_remote`; a bundle member
-/// by the bundle's size plus provider MD5 when available, otherwise by reading back exactly the
-/// member's byte range and comparing its BLAKE3.
+/// Verify the remote copy of one artifact: raw object, zstd-compressed object, FastCDC chunks,
+/// or a bundle member range.
 pub fn verify_ref(b: &dyn Backend, r: &RemoteRef, always_readback: bool, cancel: &AtomicBool) -> Result<&'static str> {
+    if !r.chunks.is_empty() {
+        let mut all_md5 = !always_readback && b.caps().server_md5;
+        for c in &r.chunks {
+            let st = b.stat(&c.remote_key)?.ok_or_else(|| backend::err(ErrKind::NotFound, format!("remote chunk missing: {}", c.remote_key)))?;
+            if st.size != c.stored_size {
+                return Err(backend::err(ErrKind::Corrupt, format!("chunk {} size {} != {}", c.chunk_id, st.size, c.stored_size)));
+            }
+            if all_md5 {
+                match (&st.md5, &c.md5) {
+                    (Some(rm), Some(em)) if rm.eq_ignore_ascii_case(em) => {}
+                    (Some(_), Some(_)) => {
+                        return Err(backend::err(ErrKind::Corrupt, format!("chunk {} MD5 mismatch", c.chunk_id)));
+                    }
+                    _ => all_md5 = false,
+                }
+            }
+        }
+        if all_md5 {
+            return Ok("provider_md5_chunks");
+        }
+        let mut whole = blake3::Hasher::new();
+        let mut total = 0u64;
+        for c in &r.chunks {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(backend::err(ErrKind::Cancelled, "cancelled"));
+            }
+            let raw_stored = b.get_bytes(&c.remote_key)?;
+            if raw_stored.len() as u64 != c.stored_size {
+                return Err(backend::err(ErrKind::Corrupt, format!("chunk {} size mismatch on read-back", c.chunk_id)));
+            }
+            let raw = if c.compression == "zstd" {
+                crate::compress::decompress_zstd_bytes(&raw_stored)
+                    .map_err(|e| backend::err(ErrKind::Corrupt, format!("chunk {} decompress failed: {e:#}", c.chunk_id)))?
+            } else {
+                raw_stored
+            };
+            let got = blake3::hash(&raw).to_hex().to_string();
+            if got != c.chunk_id {
+                return Err(backend::err(ErrKind::Corrupt, format!("chunk {} BLAKE3 mismatch on read-back", c.chunk_id)));
+            }
+            whole.update(&raw);
+            total += raw.len() as u64;
+        }
+        if total != r.size || whole.finalize().to_hex().to_string() != r.cid {
+            return Err(backend::err(ErrKind::Corrupt, "reassembled chunks do not match recorded file BLAKE3"));
+        }
+        return Ok("readback_blake3_chunks");
+    }
+    if r.compression == "zstd" && r.offset.is_none() {
+        return verify_zstd_remote(b, &r.key, &r.cid, &r.object_md5, r.object_size, r.size, always_readback, cancel);
+    }
     let Some(off) = r.offset else {
         return verify_remote(b, &r.key, &r.object_cid, &r.object_md5, r.object_size, always_readback, cancel);
     };
@@ -394,6 +475,48 @@ pub fn verify_ref(b: &dyn Backend, r: &RemoteRef, always_readback: bool, cancel:
         return Err(backend::err(ErrKind::Corrupt, "read-back BLAKE3 of the bundle member does not match"));
     }
     Ok("readback_blake3_range")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_zstd_remote(
+    b: &dyn Backend,
+    key: &str,
+    raw_cid: &str,
+    stored_md5: &str,
+    stored_size: u64,
+    raw_size: u64,
+    always_readback: bool,
+    cancel: &AtomicBool,
+) -> Result<&'static str> {
+    let st = b.stat(key)?.ok_or_else(|| backend::err(ErrKind::NotFound, format!("remote object missing after upload: {key}")))?;
+    if st.size != stored_size {
+        return Err(backend::err(ErrKind::Corrupt, format!("remote compressed size {} != expected {}", st.size, stored_size)));
+    }
+    if !always_readback && b.caps().server_md5 {
+        if let Some(rm) = &st.md5 {
+            if !rm.eq_ignore_ascii_case(stored_md5) {
+                return Err(backend::err(ErrKind::Corrupt, "remote compressed MD5 does not match"));
+            }
+            return Ok("provider_md5_zstd");
+        }
+    }
+    let tmp = std::env::temp_dir().join(format!("tierstore-verify-{}.zst", crate::util::rand_id()));
+    let res = (|| -> Result<&'static str> {
+        let mut f = fsutil::create_excl(&tmp)?;
+        let (_, n_stored) = b.get_file(key, &mut f, &backend::noop_ctl(cancel))?;
+        drop(f);
+        if n_stored != stored_size {
+            return Err(backend::err(ErrKind::Corrupt, "read-back compressed size mismatch"));
+        }
+        let (rb3, n_raw) = crate::compress::decompress_zstd_to_writer(&tmp, &mut std::io::sink())
+            .map_err(|e| backend::err(ErrKind::Corrupt, format!("read-back zstd decompress failed: {e:#}")))?;
+        if n_raw != raw_size || rb3 != raw_cid {
+            return Err(backend::err(ErrKind::Corrupt, "read-back decompressed BLAKE3 does not match local content"));
+        }
+        Ok("readback_blake3_zstd")
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    res
 }
 
 /// Refuse an upload that would push the provider below its configured free-space reserve.
@@ -444,29 +567,51 @@ pub fn process_upload(e: &Engine, transfer_id: &str, ctl: &Ctl) -> Result<()> {
     let okey = backend::object_key(&a.content_id);
     let mut dedup = false;
     let mut method = "existing";
+    let mut obj_comp = "none".to_string();
+    let mut obj_stored_size = a.size;
+    let mut obj_chunks: Vec<crate::chunks::ChunkRef> = vec![];
     if !matches!(a.state.as_str(), "remote_verified" | "archived") {
         set_state(&e.db(), &aid, state::UPLOADING, None)?;
         crate::failpoint::hit("upload.after_state_uploading")?;
         // Whole-file dedup: content already verified remotely → no bytes sent.
-        let known: Option<(String, String)> =
-            e.db().query_row("SELECT remote_key, md5 FROM objects WHERE content_id=?1", [&a.content_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-        if let Some((rk, rmd5)) = known {
-            match b.stat(&rk)? {
-                Some(s)
-                    if s.size == a.size
-                        && s.md5.as_deref().map(|m| m.eq_ignore_ascii_case(&rmd5)).unwrap_or(true)
-                        && verify_remote(&*b, &rk, &a.content_id, &a.md5, a.size, e.cfg.backend.always_readback, ctl.cancel).is_ok() =>
-                {
-                    dedup = true
+        type KnownObj = (String, String, String, Option<i64>, Option<String>);
+        let known: Option<KnownObj> = e
+            .db()
+            .query_row("SELECT remote_key, md5, compression, stored_size, chunks_json FROM objects WHERE content_id=?1", [&a.content_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()?;
+        if let Some((rk, rmd5, rcomp, rsz, rcj)) = known {
+            let parsed_chunks: Vec<crate::chunks::ChunkRef> = rcj.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+            let stored_sz = rsz.map(|x| x as u64).unwrap_or(a.size);
+            let probe = RemoteRef {
+                key: rk.clone(),
+                object_cid: a.content_id.clone(),
+                object_md5: rmd5,
+                object_size: stored_sz,
+                bundle_id: None,
+                offset: None,
+                cid: a.content_id.clone(),
+                size: a.size,
+                compression: rcomp.clone(),
+                chunks: parsed_chunks.clone(),
+            };
+            match verify_ref(&*b, &probe, e.cfg.backend.always_readback, ctl.cancel) {
+                Ok(m) => {
+                    dedup = true;
+                    method = m;
+                    obj_comp = rcomp;
+                    obj_stored_size = stored_sz;
+                    obj_chunks = parsed_chunks;
                 }
-                _ => {
+                Err(_) => {
                     e.db().execute("DELETE FROM objects WHERE content_id=?1", [&a.content_id])?;
                     e.log("object_missing", None, Some(&aid), serde_json::json!({"content_id": a.content_id}));
                 }
             }
         }
         if !dedup {
-            // Identical content may exist remotely without a local record (e.g. after DB loss).
+            // Identical raw content may exist remotely without a local record (e.g. after DB loss).
             if b.stat(&okey)?.map(|s| s.size == a.size).unwrap_or(false) {
                 if let Ok(m) = verify_remote(&*b, &okey, &a.content_id, &a.md5, a.size, e.cfg.backend.always_readback, ctl.cancel) {
                     dedup = true;
@@ -482,43 +627,117 @@ pub fn process_upload(e: &Engine, transfer_id: &str, ctl: &Ctl) -> Result<()> {
             if !cur.same_content_identity(&a.identity()) {
                 return Err(source_changed(e, &aid, transfer_id, "file changed after it was hashed"));
             }
-            let skey = backend::staging_key(transfer_id);
-            b.put_file(&src, &skey, ctl)?;
-            crate::failpoint::hit("upload.after_staging_put")?;
-            let after = fsutil::regular_file_id(&src).ok();
-            if !after.map(|x| x.same_content_identity(&a.identity())).unwrap_or(false) {
-                let _ = b.delete(&skey);
-                return Err(source_changed(e, &aid, transfer_id, "file changed during upload"));
-            }
-            match verify_remote(&*b, &skey, &a.content_id, &a.md5, a.size, e.cfg.backend.always_readback, ctl.cancel) {
-                Ok(m) => method = m,
-                Err(err) => {
-                    let _ = b.delete(&skey); // our own unverified upload; never user data
-                    return Err(err);
+
+            let use_chunked = e.cfg.archive.chunk_threshold_bytes > 0 && a.size >= e.cfg.archive.chunk_threshold_bytes;
+            if use_chunked {
+                let (refs, total_stored) = crate::chunks::split_and_upload(e, &src, &a.content_id, e.cfg.archive.compress_zstd, ctl)?;
+                let after = fsutil::regular_file_id(&src).ok();
+                if !after.map(|x| x.same_content_identity(&a.identity())).unwrap_or(false) {
+                    return Err(source_changed(e, &aid, transfer_id, "file changed during chunked upload"));
                 }
-            }
-            // Promote staging → objects/. If identical content appeared meanwhile, drop ours.
-            if b.stat(&okey)?.map(|s| s.size == a.size).unwrap_or(false)
-                && verify_remote(&*b, &okey, &a.content_id, &a.md5, a.size, e.cfg.backend.always_readback, ctl.cancel).is_ok()
-            {
-                let _ = b.delete(&skey);
+                obj_comp = "chunked".to_string();
+                obj_stored_size = total_stored;
+                obj_chunks = refs;
+                method = if b.caps().server_md5 && !e.cfg.backend.always_readback { "provider_md5_chunks" } else { "readback_blake3_chunks" };
+                let chunks_json = serde_json::to_string(&obj_chunks)?;
+                record_object_meta(e, &a.content_id, a.size, &a.md5, "chunks", method, &obj_comp, total_stored, Some(&chunks_json))?;
+                crate::failpoint::hit("upload.after_record_object")?;
             } else {
-                b.rename(&skey, &okey)?;
-                crate::failpoint::hit("upload.after_promote")?;
-                verify_remote(&*b, &okey, &a.content_id, &a.md5, a.size, false, ctl.cancel).context("verify after promote")?;
+                let run_dir = e.data_dir.join("run");
+                let _ = std::fs::create_dir_all(&run_dir);
+                let comp_tmp = run_dir.join(format!("comp-{transfer_id}.zst"));
+                let comp_out = if e.cfg.archive.compress_zstd {
+                    let c = crate::compress::smart_compress_file(&src, &comp_tmp, true)?;
+                    if c.raw_b3 != a.content_id {
+                        let _ = std::fs::remove_file(&comp_tmp);
+                        return Err(source_changed(e, &aid, transfer_id, "file changed while compressing"));
+                    }
+                    Some(c)
+                } else {
+                    None
+                };
+                let (upload_src, stored_sz, stored_md5, comp_kind) = match &comp_out {
+                    Some(c) if c.compression == "zstd" => (comp_tmp.as_path(), c.stored_size, c.stored_md5.as_str(), "zstd"),
+                    _ => (src.as_path(), a.size, a.md5.as_str(), "none"),
+                };
+                let skey = backend::staging_key(transfer_id);
+                let existing_uri: Option<String> =
+                    e.db().query_row("SELECT resume_uri FROM transfers WHERE id=?1", [transfer_id], |r| r.get(0)).optional()?.flatten();
+                let save_uri = |uri: Option<&str>| {
+                    let _ = e.db().execute("UPDATE transfers SET resume_uri=?1, updated_at=?2 WHERE id=?3", params![uri, now(), transfer_id]);
+                };
+                let put_res = b.put_file_resumable(upload_src, &skey, existing_uri.as_deref(), &save_uri, ctl);
+                if comp_tmp.exists() {
+                    let _ = std::fs::remove_file(&comp_tmp);
+                }
+                put_res?;
+                crate::failpoint::hit("upload.after_staging_put")?;
+                let after = fsutil::regular_file_id(&src).ok();
+                if !after.map(|x| x.same_content_identity(&a.identity())).unwrap_or(false) {
+                    let _ = b.delete(&skey);
+                    return Err(source_changed(e, &aid, transfer_id, "file changed during upload"));
+                }
+                let verify_res = if comp_kind == "zstd" {
+                    verify_zstd_remote(&*b, &skey, &a.content_id, stored_md5, stored_sz, a.size, e.cfg.backend.always_readback, ctl.cancel)
+                } else {
+                    verify_remote(&*b, &skey, &a.content_id, &a.md5, a.size, e.cfg.backend.always_readback, ctl.cancel)
+                };
+                match verify_res {
+                    Ok(m) => method = m,
+                    Err(err) => {
+                        let _ = b.delete(&skey); // our own unverified upload; never user data
+                        return Err(err);
+                    }
+                }
+                // Promote staging → objects/. If identical content appeared meanwhile, drop ours.
+                let already_ok = if comp_kind == "zstd" {
+                    b.stat(&okey)?.map(|s| s.size == stored_sz).unwrap_or(false)
+                        && verify_zstd_remote(&*b, &okey, &a.content_id, stored_md5, stored_sz, a.size, e.cfg.backend.always_readback, ctl.cancel).is_ok()
+                } else {
+                    b.stat(&okey)?.map(|s| s.size == a.size).unwrap_or(false)
+                        && verify_remote(&*b, &okey, &a.content_id, &a.md5, a.size, e.cfg.backend.always_readback, ctl.cancel).is_ok()
+                };
+                if already_ok {
+                    let _ = b.delete(&skey);
+                } else {
+                    b.rename(&skey, &okey)?;
+                    crate::failpoint::hit("upload.after_promote")?;
+                    if comp_kind == "zstd" {
+                        verify_zstd_remote(&*b, &okey, &a.content_id, stored_md5, stored_sz, a.size, false, ctl.cancel).context("verify zstd after promote")?;
+                    } else {
+                        verify_remote(&*b, &okey, &a.content_id, &a.md5, a.size, false, ctl.cancel).context("verify after promote")?;
+                    }
+                }
+                obj_comp = comp_kind.to_string();
+                obj_stored_size = stored_sz;
+                record_object_meta(e, &a.content_id, a.size, stored_md5, &okey, method, &obj_comp, stored_sz, None)?;
+                crate::failpoint::hit("upload.after_record_object")?;
             }
-            record_object(e, &a, &okey, method)?;
-            crate::failpoint::hit("upload.after_record_object")?;
         }
         set_state(&e.db(), &aid, state::REMOTE_VERIFIED, None)?;
         crate::failpoint::hit("upload.after_remote_verified")?;
-        e.log("remote_verified", Some(&a.path), Some(&aid), serde_json::json!({"method": method, "dedup": dedup}));
+        e.log(
+            "remote_verified",
+            Some(&a.path),
+            Some(&aid),
+            serde_json::json!({"method": method, "dedup": dedup, "compression": obj_comp, "stored_size": obj_stored_size}),
+        );
+    } else if let Ok(Some((rcomp, rsz, rcj))) = e
+        .db()
+        .query_row("SELECT compression, stored_size, chunks_json FROM objects WHERE content_id=?1", [&a.content_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?))
+        })
+        .optional()
+    {
+        obj_comp = rcomp;
+        obj_stored_size = rsz.map(|x| x as u64).unwrap_or(a.size);
+        obj_chunks = rcj.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
     }
     // Manifest (idempotent: same key, same content).
     let (provenance, summary, tags) = annotation_meta(&e.db(), &a.path);
     let mkey = backend::manifest_key(&aid);
     let m = Manifest {
-        format: 1,
+        format: if obj_comp != "none" || !obj_chunks.is_empty() { 2 } else { 1 },
         artifact_id: aid.clone(),
         path: a.path.clone(),
         name: a.name.clone(),
@@ -530,12 +749,15 @@ pub fn process_upload(e: &Engine, transfer_id: &str, ctl: &Ctl) -> Result<()> {
         size: a.size,
         mode: a.mode,
         mtime_ns: a.mtime_ns,
-        object_key: okey.clone(),
+        object_key: if obj_chunks.is_empty() { okey.clone() } else { "chunks".into() },
         archived_at: now(),
         host: hostname(),
         provenance,
         summary,
         tags,
+        compression: (obj_comp != "none").then(|| obj_comp.clone()),
+        stored_size: (obj_stored_size != a.size).then_some(obj_stored_size),
+        chunks: obj_chunks,
     };
     let body = serde_json::to_vec_pretty(&m)?;
     b.put_bytes(&mkey, &body)?;
@@ -550,6 +772,8 @@ pub fn process_upload(e: &Engine, transfer_id: &str, ctl: &Ctl) -> Result<()> {
         crate::journal::log(&db, &e.actor, "archived", Some(&a.path), Some(&aid), serde_json::json!({"dedup": dedup, "method": method, "size": a.size}))?;
     }
     crate::failpoint::hit("upload.after_archived")?;
+    crate::inspect::inspect_best_effort(e, Path::new(&a.path));
+    let _ = crate::memory::index_artifact(e, &aid, &a.path, &a.name, a.project.as_deref(), state::ARCHIVED, a.size, &m.tags);
     if a.evict_requested {
         if let Err(err) = evict(e, &aid) {
             e.log("evict_skipped", Some(&a.path), Some(&aid), serde_json::json!({"reason": format!("{err:#}")}));
@@ -564,11 +788,26 @@ fn record_object(e: &Engine, a: &Artifact, key: &str, method: &str) -> Result<()
 }
 
 pub(crate) fn record_object_raw(e: &Engine, cid: &str, size: u64, md5: &str, key: &str, method: &str) -> Result<()> {
+    record_object_meta(e, cid, size, md5, key, method, "none", size, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_object_meta(
+    e: &Engine,
+    cid: &str,
+    size: u64,
+    md5: &str,
+    key: &str,
+    method: &str,
+    compression: &str,
+    stored_size: u64,
+    chunks_json: Option<&str>,
+) -> Result<()> {
     let b = e.backend()?;
     e.db().execute(
-        "INSERT INTO objects(content_id,size,md5,backend,remote_key,verified_at,verify_method) VALUES(?1,?2,?3,?4,?5,?6,?7)
-         ON CONFLICT(content_id) DO UPDATE SET verified_at=excluded.verified_at, verify_method=excluded.verify_method, remote_key=excluded.remote_key, backend=excluded.backend",
-        params![cid, size as i64, md5, b.describe(), key, now(), method],
+        "INSERT INTO objects(content_id,size,md5,backend,remote_key,verified_at,verify_method,compression,stored_size,chunks_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+         ON CONFLICT(content_id) DO UPDATE SET md5=excluded.md5, verified_at=excluded.verified_at, verify_method=excluded.verify_method, remote_key=excluded.remote_key, backend=excluded.backend, compression=excluded.compression, stored_size=excluded.stored_size, chunks_json=excluded.chunks_json",
+        params![cid, size as i64, md5, b.describe(), key, now(), method, compression, stored_size as i64, chunks_json],
     )?;
     Ok(())
 }

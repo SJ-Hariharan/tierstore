@@ -271,7 +271,7 @@ fn mcp_protocol_legacy_and_modern() {
     let r = m.recv();
     assert_eq!(r["id"], 4, "notification produced no response");
     let tools = r["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 40);
+    assert_eq!(tools.len(), 44);
     for name in [
         "ensure_local",
         "propose_action",
@@ -336,6 +336,8 @@ fn mcp_protocol_legacy_and_modern() {
     let r = m.call(200, "rm_rf", json!({}));
     assert!(r["error"].is_object());
     m.send(&json!({"jsonrpc": "2.0", "id": 201, "method": "resources/list"}));
+    assert_eq!(m.recv()["result"]["resources"].as_array().unwrap().len(), 3);
+    m.send(&json!({"jsonrpc": "2.0", "id": 202, "method": "prompts/list"}));
     assert_eq!(m.recv()["error"]["code"], -32601);
     m.raw("{not json");
     assert_eq!(m.recv()["error"]["code"], -32700);

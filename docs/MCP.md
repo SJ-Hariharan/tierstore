@@ -96,3 +96,21 @@ automation (`tier pause`) disables auto-approval.
 | `list_reproducibles` | read | `limit`?, `project`?, `state`? | List registered and auto-detected reproducible entries under managed roots. |
 | `regenerate_artifact` | read (`execute=true` requires `regenerate` + `mcp.allow_regenerate`; restoring inputs/quarantine also requires `mcp.allow_restore`) | `execute`?, `id_or_path`, `restore_inputs`?, `timeout_seconds`? | Dry-run (`execute=false`, strictly read-only) plan or safe non-shell regeneration from recorded `recipe_argv`, restoring quarantined outputs or cloud inputs first when permitted. |
 | `storage_history` | read | `actor`?, `limit`?, `op`?, `path`? | Filtered cross-agent audit journal of storage decisions and transfers. |
+| `remember` | annotate | `content`, `kind`?, `paths`?, `pinned`?, `project`?, `tags`?, `title` | Store a persistent cross-agent memory (fact, decision, note, lineage, preference) indexed with SQLite FTS5 BM25. |
+| `recall` | read | `entity_type`?, `limit`?, `project`?, `query` | Search memories, zero-LLM content digests (GGUF, Safetensors, CSV/JSONL/Parquet, Markdown, projects), archived cloud artifacts, and reproducible outputs using FTS5 BM25. |
+| `forget` | annotate | `id` | Delete a stored episodic memory by id. |
+| `inspect_artifact` | read | `path`, `refresh`? | Return (or extract with zero LLM calls) a structured content digest for a model file, dataset, document, or project directory. |
+
+## Resources (`resources/list`, `resources/read`)
+
+Tierstore advertises the MCP `resources` capability (both `server/discover` and `initialize`) and exposes three read-only resources (requiring the `read` scope):
+
+| URI | MIME | Contents |
+|---|---|---|
+| `tierstore://workspace` | `text/plain` | Compact workspace + memory summary (backend, auto mode, cloud-only/quarantined counts, memories, digests). |
+| `tierstore://memory` | `application/json` | Recent and pinned cross-agent memories (up to 50). |
+| `tierstore://projects` | `application/json` | Detected projects with sizes, regenerable bytes, and last activity. |
+
+## Claude Code `PreToolUse` auto-hydration hook
+
+`tier integrate claude-code --apply --hook` installs both `SessionStart` (`tier hook session-start`) and `PreToolUse` (`tier hook pre-tool-use`, matching `Read|Edit|Write|MultiEdit|Bash|Glob|Grep`). Non-managed paths return `{}` in `<2 ms`. When a tool targets a managed path that is quarantined or cloud-evicted (and `mcp.allow_restore` is enabled), the hook restores, verifies, and leases it for 60 minutes transparently; for cleaned reproducibles, it injects the rebuild recipe via `additionalContext`.

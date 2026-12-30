@@ -23,6 +23,11 @@ enum Cmd {
         #[command(subcommand)]
         op: BackendOp,
     },
+    /// Authenticate directly with cloud providers (no rclone)
+    Auth {
+        #[command(subcommand)]
+        op: AuthOp,
+    },
     /// Manage the directories tierstore is allowed to touch
     Roots {
         #[command(subcommand)]
@@ -351,6 +356,59 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Enable, disable, or inspect autonomous 3-zone storage policies
+    Auto {
+        #[command(subcommand)]
+        op: AutoOp,
+    },
+    /// Store a persistent cross-agent memory indexed with SQLite FTS5 BM25
+    Remember {
+        #[arg(long, default_value = "note")]
+        kind: String,
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long = "path")]
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        pinned: bool,
+        title: String,
+        content: String,
+    },
+    /// Search memories, content digests, cloud artifacts, and reproducibles (FTS5 BM25)
+    Recall {
+        query: String,
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long = "type")]
+        entity_type: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Delete an episodic memory by id
+    Forget {
+        id: String,
+    },
+    /// Extract or view a zero-LLM content digest (GGUF, Safetensors, CSV/JSONL/Parquet, Markdown, project)
+    Inspect {
+        path: PathBuf,
+        #[arg(long)]
+        refresh: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AutoOp {
+    /// Enable autonomous storage management with a preset (balanced | aggressive | conservative)
+    On {
+        #[arg(default_value = "balanced")]
+        mode: String,
+    },
+    /// Disable autonomous storage management
+    Off,
+    /// Show current automation status and active auto-approval rules
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -455,6 +513,19 @@ fn agents_cmd(e: &Engine, op: AgentOp, j: bool) -> Result<()> {
 }
 
 #[derive(Subcommand)]
+enum AuthOp {
+    /// Interactive OAuth2 login for native Google Drive (`drive.file` scope)
+    Gdrive {
+        #[arg(long)]
+        client_id: String,
+        #[arg(long)]
+        client_secret: String,
+        #[arg(long, default_value = "tierstore")]
+        folder: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum BackendOp {
     Show,
     /// Use a directory (external disk / NAS / test dir) as the backend
@@ -468,6 +539,18 @@ enum BackendOp {
         rclone_bin: Option<String>,
         #[arg(long)]
         rclone_config: Option<String>,
+    },
+    /// Switch to the native Rust Google Drive API v3 backend (zero rclone overhead)
+    UseGdrive {
+        /// Import OAuth credentials from an existing rclone remote section
+        #[arg(long, default_value = "tierstore-gdrive")]
+        from_rclone: String,
+        /// Remote folder name under Google Drive root
+        #[arg(long, default_value = "tierstore")]
+        folder: String,
+        /// Optional path to rclone.conf (defaults to ~/.config/rclone/rclone.conf)
+        #[arg(long)]
+        rclone_config: Option<PathBuf>,
     },
     /// Check reachability, authentication and capacity
     Check,
@@ -572,6 +655,7 @@ enum PolicyOp {
 #[derive(Subcommand)]
 enum HookOp {
     SessionStart,
+    PreToolUse,
 }
 
 #[derive(Subcommand)]
@@ -627,9 +711,11 @@ fn person_only(c: &Cmd) -> Option<&'static str> {
         Cmd::Clean { .. } => "clean",
         Cmd::Repro { op: ReproOp::Clean { yes: true, .. } | ReproOp::Regenerate { yes: true, .. } } => "repro",
         Cmd::Policy { op: PolicyOp::Set { .. } } => "policy set",
+        Cmd::Auto { op: AutoOp::On { .. } | AutoOp::Off } => "auto on/off",
         Cmd::Agents { op: AgentOp::Add { .. } | AgentOp::Scopes { .. } } => "agents add/scopes",
         Cmd::Roots { op: RootsOp::Add { .. } } => "roots add",
-        Cmd::Backend { op: BackendOp::SetLocal { .. } | BackendOp::SetRclone { .. } } => "backend set",
+        Cmd::Backend { op: BackendOp::SetLocal { .. } | BackendOp::SetRclone { .. } | BackendOp::UseGdrive { .. } } => "backend set",
+        Cmd::Auth { .. } => "auth",
         Cmd::Integrate { apply: true, .. } => "integrate --apply",
         _ => return None,
     })
@@ -641,6 +727,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Mcp => return tierstore::mcp::serve(),
         Cmd::Daemon { no_ui, port } => return tierstore::daemon::run(tierstore::daemon::Options { ui: !no_ui, ui_port: port }),
         Cmd::Hook { op: HookOp::SessionStart } => return tierstore::integrations::session_start_hook(),
+        Cmd::Hook { op: HookOp::PreToolUse } => return tierstore::integrations::pre_tool_use_hook(),
         _ => {}
     }
     if let (Some(what), Some(agent)) = (person_only(&cli.cmd), tierstore::access::agent_shell()) {
@@ -673,6 +760,33 @@ fn run(cli: Cli) -> Result<()> {
                 e.set_config(c)?;
                 println!("backend: rclone remote {remote}. Run `tier backend check`.");
             }
+            BackendOp::UseGdrive { from_rclone, folder, rclone_config } => {
+                let auth_path = e.data_dir.join("gdrive_auth.json");
+                let rconf = rclone_config.unwrap_or_else(|| tierstore::service::home().unwrap_or_default().join(".config/rclone/rclone.conf"));
+                let _auth = backend::gdrive::GDriveAuth::import_from_rclone_conf(&rconf, &from_rclone, &auth_path)?;
+                let mut c = e.cfg.clone();
+                c.backend = tierstore::config::BackendConfig {
+                    kind: "gdrive".into(),
+                    gdrive_folder: Some(folder.clone()),
+                    gdrive_auth_path: Some(auth_path.to_string_lossy().into()),
+                    ..Default::default()
+                };
+                e.set_config(c)?;
+                let b = e.backend()?;
+                b.check().context("native Google Drive connectivity check failed")?;
+                let _ = tierstore::status::refresh_cloud_status(&e);
+                let v = json!({
+                    "backend": b.describe(),
+                    "auth_path": auth_path.to_string_lossy(),
+                    "imported_from": from_rclone,
+                    "ok": true,
+                });
+                out(j, &v, || {
+                    println!("backend: {} (native Rust Drive API v3, zero rclone)", b.describe());
+                    println!("credentials imported from rclone [{from_rclone}] → {} (0600)", auth_path.display());
+                    println!("live connectivity check: OK");
+                });
+            }
             BackendOp::Check => {
                 let b = e.backend()?;
                 let r = b.check();
@@ -702,6 +816,24 @@ fn run(cli: Cli) -> Result<()> {
                 r?;
             }
             BackendOp::GdriveSetup => print_gdrive_setup(),
+        },
+        Cmd::Auth { op } => match op {
+            AuthOp::Gdrive { client_id, client_secret, folder } => {
+                let auth_path = e.data_dir.join("gdrive_auth.json");
+                let _auth = backend::gdrive::GDriveAuth::interactive_oauth_login(&client_id, &client_secret, &auth_path)?;
+                let mut c = e.cfg.clone();
+                c.backend = tierstore::config::BackendConfig {
+                    kind: "gdrive".into(),
+                    gdrive_folder: Some(folder),
+                    gdrive_auth_path: Some(auth_path.to_string_lossy().into()),
+                    ..Default::default()
+                };
+                e.set_config(c)?;
+                let b = e.backend()?;
+                b.check()?;
+                let _ = tierstore::status::refresh_cloud_status(&e);
+                println!("authenticated and switched to native backend: {}", b.describe());
+            }
         },
         Cmd::Roots { op } => match op {
             RootsOp::Add { path, allow_home } => {
@@ -948,6 +1080,108 @@ fn run(cli: Cli) -> Result<()> {
             });
         }
         Cmd::Reclaim { ids, yes } => reclaim_cmd(&e, ids, yes, j)?,
+        Cmd::Auto { op } => {
+            match op {
+                AutoOp::On { mode } => {
+                    let v = policy::apply_auto_preset(&mut e, &mode)?;
+                    out(j, &v, || {
+                        println!("autonomous storage management: ON ({mode})");
+                        println!(
+                            "  auto-clean reproducibles: {} | pressure eviction: {} | min grace: {}h",
+                            v["auto_clean_reproducible"], v["pressure_eviction"], v["min_grace_hours"]
+                        );
+                        println!("  auto-approval rules installed: {}", v["auto_rules"].as_array().map(|a| a.len()).unwrap_or(0));
+                    });
+                }
+                AutoOp::Off => {
+                    let v = policy::apply_auto_preset(&mut e, "off")?;
+                    out(j, &v, || println!("autonomous storage management: OFF"));
+                }
+                AutoOp::Status => {
+                    let rules: Vec<serde_json::Value> = e
+                    .cfg
+                    .approvals
+                    .rules
+                    .iter()
+                    .map(|r| json!({"name": r.name, "action": r.action, "min_idle_days": r.min_idle_days, "categories": r.categories, "max_bytes": r.max_bytes}))
+                    .collect();
+                    let v = json!({
+                        "enabled": e.cfg.automation.enabled,
+                        "pressure_eviction": e.cfg.automation.pressure_eviction,
+                        "archive_cold_when_over_budget": e.cfg.automation.archive_cold_when_over_budget,
+                        "auto_clean_reproducible": e.cfg.automation.auto_clean_reproducible,
+                        "min_grace_hours": e.cfg.automation.min_grace_hours,
+                        "quarantine_hours": e.cfg.archive.quarantine_hours,
+                        "rules": rules,
+                    });
+                    out(j, &v, || {
+                        println!(
+                            "automation: {} | pressure_eviction: {} | auto_clean_reproducible: {} | min_grace: {}h",
+                            if e.cfg.automation.enabled { "ON" } else { "OFF" },
+                            e.cfg.automation.pressure_eviction,
+                            e.cfg.automation.auto_clean_reproducible,
+                            e.cfg.automation.min_grace_hours
+                        );
+                        for r in &e.cfg.approvals.rules {
+                            println!("  rule {:<30} action={:<14} idle>={}d max_bytes={}", r.name, r.action, r.min_idle_days, hb(r.max_bytes));
+                        }
+                    });
+                }
+            }
+        }
+        Cmd::Remember { kind, project, tags, paths, pinned, title, content } => {
+            let proj_s = project.as_ref().map(|p| p.to_string_lossy().to_string());
+            let path_ss: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
+            let entry = tierstore::memory::remember(
+                &e,
+                tierstore::memory::RememberInput {
+                    kind: &kind,
+                    title: &title,
+                    content: &content,
+                    project: proj_s.as_deref(),
+                    tags: &tags,
+                    paths: &path_ss,
+                    pinned,
+                },
+            )?;
+            let v = serde_json::to_value(&entry)?;
+            out(j, &v, || println!("remembered [{}] {} ({})", entry.kind, entry.title, entry.id));
+        }
+        Cmd::Recall { query, project, entity_type, limit } => {
+            let proj_s = project.as_ref().map(|p| p.to_string_lossy().to_string());
+            let hits = tierstore::memory::recall(&e, &query, proj_s.as_deref(), entity_type.as_deref(), limit)?;
+            let v = json!({"query": query, "hits": hits});
+            out(j, &v, || {
+                if hits.is_empty() {
+                    println!("no matches for {query:?}");
+                }
+                for h in &hits {
+                    println!("[{:<12}] {:<28}  {}  ({:.2})", h.entity_type, h.title, h.snippet, h.score);
+                    if !h.path.is_empty() {
+                        println!("               {}", h.path);
+                    }
+                }
+            });
+        }
+        Cmd::Forget { id } => {
+            let removed = tierstore::memory::forget(&e, &id)?;
+            out(j, &json!({"id": id, "removed": removed}), || println!("{}", if removed { format!("forgot {id}") } else { format!("no memory with id {id}") }));
+        }
+        Cmd::Inspect { path, refresh } => {
+            let abs = std::fs::canonicalize(&path).unwrap_or(path);
+            let rec = if !refresh { tierstore::inspect::get_digest(&e, &abs)? } else { None };
+            let rec = match rec {
+                Some(r) => Some(r),
+                None => tierstore::inspect::inspect_and_store(&e, &abs)?,
+            };
+            match rec {
+                Some(r) => {
+                    let v = serde_json::to_value(&r)?;
+                    out(j, &v, || println!("[{}] {} — {}", r.kind, r.path, r.summary));
+                }
+                None => out(j, &json!({"path": abs.to_string_lossy(), "digest": null}), || println!("no supported digest for {}", abs.display())),
+            }
+        }
         Cmd::Pause { reason } => {
             archive::set_paused(&e, true, reason.as_deref())?;
             out(j, &json!({"paused": true}), || println!("paused: no automatic archive, eviction or purge, and no transfers, until `tier resume`"));

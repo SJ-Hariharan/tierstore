@@ -30,12 +30,16 @@ pub struct Config {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct BackendConfig {
-    /// "none" | "local" | "rclone"
+    /// "none" | "local" | "rclone" | "gdrive"
     pub kind: String,
     /// local: directory (an external disk, NAS mount, or a test dir).
     pub path: Option<String>,
     /// rclone: "remote:folder", e.g. "tierstore-gdrive:tierstore".
     pub remote: Option<String>,
+    /// gdrive: top-level folder path inside Google Drive (e.g. "tierstore").
+    pub gdrive_folder: Option<String>,
+    /// gdrive: override path to `gdrive_auth.json` (default: `<data>/gdrive_auth.json`).
+    pub gdrive_auth_path: Option<String>,
     /// rclone binary (default: found on PATH or Homebrew).
     pub rclone_bin: Option<String>,
     /// rclone config file override (default: rclone's own).
@@ -109,6 +113,10 @@ pub struct ArchiveConfig {
     pub bundle_target_bytes: u64,
     /// Fewer queued small files than this are uploaded one by one.
     pub bundle_min_files: u64,
+    /// Smart Zstandard compression (skips incompressible formats via magic + 64 KiB trial).
+    pub compress_zstd: bool,
+    /// Files ≥ this size use FastCDC content-defined chunking (0 = disabled).
+    pub chunk_threshold_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -285,7 +293,17 @@ impl Default for Config {
 
 impl Default for BackendConfig {
     fn default() -> Self {
-        BackendConfig { kind: "none".into(), path: None, remote: None, rclone_bin: None, rclone_config: None, always_readback: false, rcd: true }
+        BackendConfig {
+            kind: "none".into(),
+            path: None,
+            remote: None,
+            gdrive_folder: None,
+            gdrive_auth_path: None,
+            rclone_bin: None,
+            rclone_config: None,
+            always_readback: false,
+            rcd: true,
+        }
     }
 }
 impl Default for TransferConfig {
@@ -328,6 +346,8 @@ impl Default for ArchiveConfig {
             bundle_max_file_bytes: 4 * MIB,
             bundle_target_bytes: 64 * MIB,
             bundle_min_files: 2,
+            compress_zstd: true,
+            chunk_threshold_bytes: 32 * MIB,
         }
     }
 }
@@ -378,6 +398,7 @@ impl Config {
         match self.backend.kind.as_str() {
             "none" => {}
             "local" => anyhow::ensure!(self.backend.path.is_some(), "backend.kind=local needs backend.path"),
+            "gdrive" => {}
             "rclone" => {
                 let r = self.backend.remote.as_deref().unwrap_or("");
                 anyhow::ensure!(crate::backend::rclone::valid_remote(r), "backend.remote must look like 'name:folder' (got {r:?})");

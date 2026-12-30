@@ -5,23 +5,38 @@ use crate::util::now;
 use anyhow::Result;
 use serde_json::{json, Value};
 
-/// Cloud capacity is cached for two minutes so frequent UI refreshes do not hit provider quotas.
-pub fn cloud_status(e: &Engine, max_age: i64) -> Value {
+/// Non-blocking read of cached cloud capacity from SQLite (`<5ms`).
+/// Never performs network I/O; use `refresh_cloud_status` when an explicit live probe is requested.
+pub fn cloud_status(e: &Engine, _max_age: i64) -> Value {
     let Some(b) = e.backend.as_ref() else {
         return json!({"backend": e.cfg.backend.kind, "available": false, "error": if e.cfg.backend.kind == "none" { "no backend configured" } else { "backend failed to initialise" }});
     };
     if let Ok(Some(s)) = crate::db::kv_get(&e.db(), "cloud_status") {
-        if let Ok(v) = serde_json::from_str::<Value>(&s) {
-            if let Some(t) = v["checked_at"].as_i64().filter(|t| now() - t < max_age) {
-                if v["backend"] == b.describe() {
-                    let mut v = v;
-                    v["source"] = json!("cached");
-                    v["age_s"] = json!(now() - t);
-                    return v;
-                }
+        if let Ok(mut v) = serde_json::from_str::<Value>(&s) {
+            if v["backend"] == b.describe() {
+                let age = v["checked_at"].as_i64().map(|t| (now() - t).max(0));
+                v["source"] = json!("cached");
+                v["age_s"] = json!(age);
+                return v;
             }
         }
     }
+    json!({
+        "backend": b.describe(),
+        "available": false,
+        "stale": true,
+        "error": "cloud status not fetched yet (daemon refreshes in background, or run `tier setup` / `drive_usage(refresh=true)`)",
+        "caps": b.caps(),
+        "source": "none",
+        "age_s": Value::Null
+    })
+}
+
+/// Explicitly probe the configured cloud backend and update the SQLite cache.
+pub fn refresh_cloud_status(e: &Engine) -> Value {
+    let Some(b) = e.backend.as_ref() else {
+        return json!({"backend": e.cfg.backend.kind, "available": false, "error": if e.cfg.backend.kind == "none" { "no backend configured" } else { "backend failed to initialise" }});
+    };
     let v = match b.capacity() {
         Ok(c) => {
             json!({"backend": b.describe(), "available": true, "total": c.total, "used": c.used, "free": c.free, "caps": b.caps(), "checked_at": now()})

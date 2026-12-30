@@ -194,13 +194,15 @@ pub fn tool_scope(tool: &str) -> Result<Option<&'static str>> {
         | "explain_path"
         | "optimize_project"
         | "list_reproducibles"
-        | "storage_history" => Some("read"),
+        | "storage_history"
+        | "recall"
+        | "inspect_artifact" => Some("read"),
         "reserve_storage" | "release_storage" => Some("reserve"),
         "acquire_lease" | "release_lease" | "pin_artifact" | "unpin_artifact" => Some("lease"),
         "retrieve_file" | "retrieve_project" | "undo_eviction" => Some("restore"),
         "ensure_local" => Some("restore"),        // and lease, checked in the tool
         "regenerate_artifact" => Some("restore"), // and regenerate when execute=true
-        "annotate_path" | "register_reproducible" => Some("annotate"),
+        "annotate_path" | "register_reproducible" | "remember" | "forget" => Some("annotate"),
         "propose_action" => Some("propose"),
         "archive_file" | "archive_project" => Some("archive"),
         "evict_file" => Some("evict"),

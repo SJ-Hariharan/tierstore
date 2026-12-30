@@ -235,15 +235,33 @@ fn restore_locked(e: &Engine, a: &Artifact, dest: &Path, to_original: bool, o: &
     let ctl = Ctl { progress: &prog, cancel: o.ctl.cancel, bwlimit_bps: e.cfg.transfers.download_kbps * 1024 };
     let res = (|| -> Result<()> {
         let mut f = fsutil::create_excl(&tmp)?;
-        let (b3, n) = match rref.offset {
-            // A bundle member: read exactly its byte range of the bundle object.
-            Some(off) => {
-                let mut w = std::io::BufWriter::new(&mut f);
-                let r = b.get_range(&rref.key, off, rref.size, &mut w, &ctl)?;
-                std::io::Write::flush(&mut w)?;
-                r
+        let (b3, n) = if rref.is_chunked() {
+            let n = crate::chunks::download_and_reassemble(e, &rref.chunks, &mut f, &a.content_id, &ctl)?;
+            (a.content_id.clone(), n)
+        } else if rref.compression == "zstd" && rref.offset.is_none() {
+            let ztmp = parent.join(format!(".tierstore-zst-{rid}"));
+            let zres = (|| -> Result<(String, u64)> {
+                let mut zf = fsutil::create_excl(&ztmp)?;
+                let (_, zsz) = b.get_file(&rref.key, &mut zf, &ctl)?;
+                drop(zf);
+                if zsz != rref.object_size {
+                    return Err(backend::err(ErrKind::Corrupt, "downloaded compressed size does not match recorded object"));
+                }
+                crate::compress::decompress_zstd_to_file(&ztmp, &mut f)
+            })();
+            let _ = std::fs::remove_file(&ztmp);
+            zres?
+        } else {
+            match rref.offset {
+                // A bundle member: read exactly its byte range of the bundle object.
+                Some(off) => {
+                    let mut w = std::io::BufWriter::new(&mut f);
+                    let r = b.get_range(&rref.key, off, rref.size, &mut w, &ctl)?;
+                    std::io::Write::flush(&mut w)?;
+                    r
+                }
+                None => b.get_file(&rref.key, &mut f, &ctl)?,
             }
-            None => b.get_file(&rref.key, &mut f, &ctl)?,
         };
         drop(f);
         if n != a.size || b3 != a.content_id {

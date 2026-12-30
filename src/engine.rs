@@ -41,8 +41,12 @@ impl Engine {
         restore_roots_backup(&conn, &data_dir);
         let roots = load_roots(&conn)?;
         let guard = Guard::new(roots, &cfg.protected, &cfg.exclude, data_dir.clone())?;
+        let mut bcfg = cfg.backend.clone();
+        if bcfg.kind == "rclone" && !matches!(actor, "daemon" | "test") {
+            bcfg.rcd = false;
+        }
         let backend: Option<Arc<dyn Backend>> =
-            match crate::backend::from_config(&cfg.backend, &data_dir.join("run"), cfg.transfers.upload_kbps, cfg.transfers.download_kbps) {
+            match crate::backend::from_config(&bcfg, &data_dir.join("run"), cfg.transfers.upload_kbps, cfg.transfers.download_kbps) {
                 Ok(b) => b.map(Arc::from),
                 Err(e) => {
                     // An unavailable provider must not break local operations.
@@ -87,9 +91,12 @@ impl Engine {
         self.cfg = Config::load(&self.config_path())?;
         let roots = load_roots(&self.db())?;
         self.guard = Guard::new(roots, &self.cfg.protected, &self.cfg.exclude, self.data_dir.clone())?;
+        let mut bcfg = self.cfg.backend.clone();
+        if bcfg.kind == "rclone" && !matches!(self.actor.as_str(), "daemon" | "test") {
+            bcfg.rcd = false;
+        }
         self.backend =
-            crate::backend::from_config(&self.cfg.backend, &self.data_dir.join("run"), self.cfg.transfers.upload_kbps, self.cfg.transfers.download_kbps)?
-                .map(Arc::from);
+            crate::backend::from_config(&bcfg, &self.data_dir.join("run"), self.cfg.transfers.upload_kbps, self.cfg.transfers.download_kbps)?.map(Arc::from);
         Ok(())
     }
 

@@ -30,6 +30,9 @@ notify = { version = "6", default-features = false, features = ["macos_fsevent"]
 tiny_http = "0.12"
 getrandom = "0.2"
 hex = "0.4"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+zstd = "0.13"
+fastcdc = "3"
 
 [dev-dependencies]
 tempfile = "3"

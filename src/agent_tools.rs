@@ -44,6 +44,10 @@ pub fn tool_list() -> Vec<Value> {
         json!({"name": "list_reproducibles", "description": "List auto-detected and registered reproducible outputs and their regeneration recipes/states.", "inputSchema": schema(json!({"project": path, "state": {"type": "string", "enum": ["present", "quarantined", "cleaned", "regenerating", "failed"]}, "limit": limit}), &[]), "annotations": ro}),
         json!({"name": "regenerate_artifact", "description": "Inspect or regenerate a cleaned/quarantined reproducible output. Restores from quarantine if still there; restores missing archived inputs if restore_inputs=true; execute=true requires mcp.allow_regenerate=true and the `regenerate` scope.", "inputSchema": schema(json!({"id_or_path": {"type": "string", "maxLength": 4096}, "execute": {"type": "boolean"}, "restore_inputs": {"type": "boolean"}, "timeout_seconds": {"type": "integer", "minimum": 5, "maximum": 1800}}), &["id_or_path"]), "annotations": {"destructiveHint": false, "idempotentHint": true}}),
         json!({"name": "storage_history", "description": "Cross-agent audit journal of storage decisions, filtered optionally by path prefix, actor, or operation.", "inputSchema": schema(json!({"path": path, "actor": {"type": "string", "maxLength": 64}, "op": {"type": "string", "maxLength": 64}, "limit": limit}), &[]), "annotations": ro}),
+        json!({"name": "remember", "description": "Store a persistent cross-agent memory (fact, decision, note, lineage, preference) indexed with SQLite FTS5 BM25.", "inputSchema": schema(json!({"kind": {"type": "string", "enum": ["fact", "decision", "note", "lineage", "preference"]}, "title": {"type": "string", "maxLength": 200}, "content": {"type": "string", "maxLength": 4000}, "project": path, "tags": str_arr, "paths": str_arr, "pinned": {"type": "boolean"}}), &["title", "content"]), "annotations": {"destructiveHint": false, "idempotentHint": true}}),
+        json!({"name": "recall", "description": "Search memories, zero-LLM content digests (GGUF, Safetensors, CSV/JSONL/Parquet, Markdown, projects), archived cloud artifacts, and reproducible outputs using FTS5 BM25.", "inputSchema": schema(json!({"query": {"type": "string", "maxLength": 512}, "project": path, "entity_type": {"type": "string", "enum": ["memory", "digest", "artifact", "reproducible"]}, "limit": limit}), &["query"]), "annotations": ro}),
+        json!({"name": "forget", "description": "Delete a stored episodic memory by id.", "inputSchema": schema(json!({"id": {"type": "string", "maxLength": 64}}), &["id"]), "annotations": {"destructiveHint": false, "idempotentHint": true}}),
+        json!({"name": "inspect_artifact", "description": "Return (or extract with zero LLM calls) a structured content digest for a model file (GGUF/Safetensors), dataset (CSV/TSV/JSONL/Parquet), document, or project directory.", "inputSchema": schema(json!({"path": path, "refresh": {"type": "boolean"}}), &["path"]), "annotations": ro}),
     ]
 }
 
@@ -75,7 +79,7 @@ pub fn call(e: &Arc<Engine>, ident: &Identity, leases: &Arc<Mutex<Vec<String>>>,
         "cold_candidates" => json!({"candidates": crate::policy::cold_candidates(e, limit)?}),
         "drive_usage" => {
             if a.get("refresh").and_then(|v| v.as_bool()).unwrap_or(false) {
-                let _ = crate::status::cloud_status(e, 0);
+                let _ = crate::status::refresh_cloud_status(e);
             }
             let b = crate::status::budgets_json(e)?;
             json!({"cloud": b["cloud"], "backend": crate::status::cloud_status(e, 600)})
@@ -191,6 +195,44 @@ pub fn call(e: &Arc<Engine>, ident: &Identity, leases: &Arc<Mutex<Vec<String>>>,
         "storage_history" => {
             let p = s(a, "path").map(crate::paths::parse_untrusted).transpose()?;
             crate::context::storage_history(e, p.as_deref(), s(a, "actor"), s(a, "op"), limit as i64)?
+        }
+        "remember" => {
+            let title = s(a, "title").context("title required")?;
+            let content = s(a, "content").context("content required")?;
+            let kind = s(a, "kind").unwrap_or("note");
+            let proj = s(a, "project");
+            let tags = str_arr(a, "tags")?;
+            let mem_paths = str_arr(a, "paths")?;
+            let pinned = a.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+            let entry =
+                crate::memory::remember(e, crate::memory::RememberInput { kind, title, content, project: proj, tags: &tags, paths: &mem_paths, pinned })?;
+            serde_json::to_value(entry)?
+        }
+        "recall" => {
+            let q = s(a, "query").context("query required")?;
+            let hits = crate::memory::recall(e, q, s(a, "project"), s(a, "entity_type"), limit)?;
+            json!({"query": q, "hits": hits})
+        }
+        "forget" => {
+            let id = s(a, "id").context("id required")?;
+            let removed = crate::memory::forget(e, id)?;
+            json!({"id": id, "removed": removed})
+        }
+        "inspect_artifact" => {
+            let p = crate::paths::parse_untrusted(s(a, "path").context("path required")?)?;
+            let refresh = a.get("refresh").and_then(|v| v.as_bool()).unwrap_or(false);
+            let rec = if !refresh { crate::inspect::get_digest(e, &p)? } else { None };
+            let rec = match rec {
+                Some(r) => Some(r),
+                None => {
+                    let (full, _) = e.guard.check_existing(&p)?;
+                    crate::inspect::inspect_and_store(e, &full)?
+                }
+            };
+            match rec {
+                Some(r) => serde_json::to_value(r)?,
+                None => json!({"path": p.to_string_lossy(), "digest": null, "note": "unsupported file format or empty"}),
+            }
         }
         _ => return Ok(None),
     };

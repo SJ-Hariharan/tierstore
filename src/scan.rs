@@ -87,6 +87,7 @@ pub fn scan_root(e: &Engine, root: &Path) -> Result<ScanStats> {
         let names: HashSet<String> = entries.iter().filter_map(|en| en.file_name().to_str().map(String::from)).collect();
         if let Some(kind) = project::project_kind(&names) {
             let pid = upsert_project(e, &dir, kind)?;
+            crate::inspect::inspect_best_effort(e, &dir);
             project_ids.push(pid);
             proj = Some(pid);
             st.projects += 1;
@@ -190,6 +191,12 @@ pub fn scan_root(e: &Engine, root: &Path) -> Result<ScanStats> {
             };
             let ctx = FileCtx { cfg: &e.cfg, rules: &rules, now, protected: e.guard.is_protected(&path), git, in_project: proj.is_some() };
             let class = classify::classify_file(&path, m.size(), m.mtime(), m.ctime(), m.nlink(), &ctx);
+            if matches!(
+                path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+                "gguf" | "safetensors" | "csv" | "tsv" | "jsonl" | "ndjson" | "parquet" | "md"
+            ) {
+                crate::inspect::inspect_best_effort(e, &path);
+            }
             st.files += 1;
             st.logical_bytes += m.size();
             st.alloc_bytes += m.blocks() * 512;
@@ -236,6 +243,7 @@ pub fn scan_root(e: &Engine, root: &Path) -> Result<ScanStats> {
         }
     }
     let _ = crate::context::write_root_catalog(e, root);
+    let _ = crate::memory::write_root_memory_md(e, root);
     st.duration_ms = t0.elapsed().as_millis() as u64;
     e.log("scan", Some(&st.root), None, serde_json::to_value(&st)?);
     Ok(st)

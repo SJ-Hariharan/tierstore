@@ -1,11 +1,13 @@
 # Tierstore
 
 Storage management for a small-SSD Mac, built to be driven by coding agents. Tell Claude Code, Codex or
-Antigravity to "use Tierstore", and the agent can see what uses the disk, archive cold files to Google
-Drive (or any rclone remote, or a local disk), free local space only once a verified copy exists, and
-bring files back the moment it needs them. You stay in charge: every agent has its own scoped token,
-anything outside your auto-approve rules waits for you, `tier pause` stops all automation, and any
-eviction can be undone with one command.
+Antigravity to "use Tierstore", and the agent can see what uses the disk, archive cold files directly to
+Google Drive API v3 (native Rust, zero `rclone` overhead — plus optional `rclone` or local disk backends),
+smart-compress compressible blobs with Zstd, deduplicate large files with FastCDC content-defined chunks,
+index models/datasets/docs with zero-LLM content digests and unified SQLite FTS5 BM25 memory, free local
+space only once a verified copy exists, and transparently hydrate files back the moment they are needed.
+You stay in charge: every agent has its own scoped token, anything outside your auto-approve rules waits
+for you, `tier pause` stops all automation, and any eviction can be undone with one command.
 
 It is **not a backup tool**. An evicted file has exactly one copy: the remote one. See
 [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
@@ -76,7 +78,7 @@ Re-run `scripts/install.sh` to update; an installed service is re-pointed and re
 ```bash
 tier integrate claude-code          # dry run: shows the exact diff to ~/.claude.json and the skill file
 tier integrate claude-code --apply  # backup, write, issue this client's own token
-tier integrate claude-code --apply --hook  # also installs the Claude Code SessionStart low-disk/alert hook
+tier integrate claude-code --apply --hook  # also installs SessionStart + PreToolUse auto-hydration hooks
 tier integrate codex --apply        # $CODEX_HOME/config.toml + a section in $CODEX_HOME/AGENTS.md
 tier integrate antigravity --apply  # ~/.gemini/config/mcp_config.json + ~/.gemini/AGENTS.md
 tier integrate generic --json       # standard mcpServers snippet + token for Neon or any MCP client
@@ -124,21 +126,41 @@ Every destructive command is a dry run without `--yes`. Space is reported in thr
 **uploaded** (still on disk), **quarantined** (still on disk until purged), **reclaimed** (deleted, an
 estimate: APFS snapshots and clones can keep blocks allocated; `tier reclaim` prints the measured change).
 
-## Google Drive
+## Autonomous 3-zone mode & agent memory
 
-`tier backend gdrive-setup` prints the steps:
+```bash
+tier auto on balanced        # enables pressure relief, auto-clean reproducibles, safe auto-approval rules
+tier auto on conservative    # longer grace (72 h) and copy-only cold archival
+tier auto on aggressive      # shorter grace (6 h) and faster idle offload
+tier auto status             # inspect active mode and auto-approval rules
+tier auto off                # disable automation
 
-1. `brew install rclone`
-2. Create your own Google OAuth "Desktop app" client with the Drive API enabled
-   (rclone's shared client is being retired in 2026).
-3. `rclone config create tierstore-gdrive drive scope=drive.file client_id=<ID> client_secret=<SECRET>`.
-   This opens Google sign-in. `drive.file` limits rclone to the files it creates. Tokens stay in
-   rclone's config; tierstore never reads them.
-4. `tier setup --remote tierstore-gdrive:tierstore` (checks that the remote exists and is reachable;
-   it refuses to replace an already configured backend unless you pass `--replace-backend`)
+tier inspect path/to/model.gguf                     # zero-LLM digest (GGUF/Safetensors/CSV/JSONL/Parquet/MD/project)
+tier remember --kind decision "Quantization" "Use Q4_K_M checkpoint after eval passes" --tag ml
+tier recall "Q4_K_M"                                # unified SQLite FTS5 BM25 search across memories/digests/artifacts
+tier forget <memory-id>
+```
 
-Drive verifies uploads by its server-computed MD5. If you wrap the remote in rclone `crypt`, tierstore
-verifies by a full read-back instead.
+## Google Drive (native Rust API v3 — zero rclone required)
+
+Switch directly to the native `ureq` + `rustls` Google Drive API v3 backend (supports 8 MiB resumable
+uploads with `308 Resume Incomplete` recovery, persistent SQLite `drive_nodes` folder/file ID caching,
+server-side `PATCH` promotion, `md5Checksum` verification, and locked silent OAuth refresh):
+
+```bash
+# Option A: import existing OAuth credentials from rclone into gdrive_auth.json (0600)
+tier backend use-gdrive --from-rclone tierstore-gdrive --folder tierstore
+
+# Option B: interactive loopback OAuth2 login (drive.file scope, no rclone needed)
+tier auth gdrive --client-id <ID> --client-secret <SECRET> --folder tierstore
+```
+
+Legacy `rclone` remotes (`tier backend set-rclone <remote>:<folder>`) remain supported as an optional fallback.
+`tier backend gdrive-setup` prints the step-by-step Google OAuth Desktop app setup instructions.
+
+Drive verifies uploads by its server-computed MD5. Smart Zstd compression skips already-compressed formats
+via magic bytes and a 64 KiB trial ratio check, and files ≥ 32 MiB use FastCDC content-defined chunking
+(`1 MiB` min / `4 MiB` avg / `8 MiB` max) for cross-file chunk deduplication.
 
 ## Background service, dashboard and menu bar
 

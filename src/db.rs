@@ -13,10 +13,82 @@ use std::path::Path;
 use std::time::Duration;
 
 /// Schema version this binary writes. Equals `MIGRATIONS.len()`.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
-/// Ordered migrations: index 0 creates v1, index 1 upgrades v1 → v2, index 2 upgrades v2 → v3.
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, V2, V3];
+/// Ordered migrations: index 0 creates v1, index 1 upgrades v1 → v2, index 2 upgrades v2 → v3, index 3 upgrades v3 → v4.
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, V2, V3, V4];
+
+/// v3 → v4: native Google Drive node cache, compression/FastCDC chunking metadata, resumable
+/// upload URIs, zero-LLM content digests, episodic agent memories, and unified FTS5 search index.
+const V4: &str = r#"
+CREATE TABLE IF NOT EXISTS drive_nodes (
+  remote_root TEXT NOT NULL,
+  key_path TEXT NOT NULL,
+  file_id TEXT NOT NULL,
+  is_dir INTEGER NOT NULL,
+  md5 TEXT,
+  size INTEGER,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(remote_root, key_path)
+);
+
+ALTER TABLE objects ADD COLUMN compression TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE objects ADD COLUMN stored_size INTEGER;
+ALTER TABLE objects ADD COLUMN chunks_json TEXT;
+
+CREATE TABLE IF NOT EXISTS chunks (
+  chunk_id TEXT PRIMARY KEY,
+  remote_key TEXT NOT NULL,
+  raw_size INTEGER NOT NULL,
+  stored_size INTEGER NOT NULL,
+  compression TEXT NOT NULL,
+  md5 TEXT,
+  verified_at INTEGER NOT NULL
+);
+
+ALTER TABLE transfers ADD COLUMN resume_uri TEXT;
+
+CREATE TABLE IF NOT EXISTS digests (
+  path TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  project TEXT,
+  title TEXT,
+  summary TEXT NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  content_hash TEXT,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS digests_project ON digests(project);
+
+CREATE TABLE IF NOT EXISTS memories (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  project TEXT,
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  tags TEXT NOT NULL DEFAULT '[]',
+  paths TEXT NOT NULL DEFAULT '[]',
+  actor TEXT NOT NULL,
+  confidence REAL NOT NULL DEFAULT 1.0,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memories_project ON memories(project);
+CREATE INDEX IF NOT EXISTS memories_kind ON memories(kind);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+  entity_type UNINDEXED,
+  entity_id UNINDEXED,
+  project,
+  path,
+  title,
+  body,
+  tags,
+  tokenize='porter unicode61'
+);
+"#;
 
 /// v2 → v3: restore thrashing counter, sensitivity classification, reproducible artifact registry,
 /// agent annotations/provenance, and operational alerts (auth/quota escalation).

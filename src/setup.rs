@@ -171,26 +171,45 @@ pub fn report(e: &Engine, check_backend: bool) -> Value {
         )),
     }
 
-    // rclone + remotes
-    let rclone = crate::backend::rclone::find_rclone(e.cfg.backend.rclone_bin.as_deref());
+    // rclone + remotes (only relevant when not using native gdrive backend)
+    let kind = e.cfg.backend.kind.as_str();
+    let rclone = if kind == "gdrive" { None } else { crate::backend::rclone::find_rclone(e.cfg.backend.rclone_bin.as_deref()) };
     let remotes = rclone.as_deref().and_then(|r| rclone_remotes(r, e.cfg.backend.rclone_config.as_deref())).unwrap_or_default();
-    match &rclone {
-        Some(r) => {
-            let v = run(r, &["version"]).and_then(|s| s.lines().next().map(String::from)).unwrap_or_default();
-            items.push(item(
+    if kind == "gdrive" {
+        let auth_path = e.cfg.backend.gdrive_auth_path.as_deref().map(PathBuf::from).unwrap_or_else(|| e.data_dir.join("gdrive_auth.json"));
+        let has_auth = auth_path.is_file();
+        items.push(item(
+            "gdrive_auth",
+            "native Google Drive auth",
+            Some(has_auth),
+            if has_auth { format!("configured ({}, zero rclone needed)", auth_path.display()) } else { format!("missing {}", auth_path.display()) },
+            (!has_auth).then(|| "tier backend use-gdrive --from-rclone tierstore-gdrive  (or `tier auth gdrive --client-id ... --client-secret ...`)".into()),
+        ));
+    } else {
+        match &rclone {
+            Some(r) => {
+                let v = run(r, &["version"]).and_then(|s| s.lines().next().map(String::from)).unwrap_or_default();
+                items.push(item(
+                    "rclone",
+                    "rclone available",
+                    Some(true),
+                    format!("{r} {v}; remotes: {}", if remotes.is_empty() { "none".into() } else { remotes.join(", ") }),
+                    None,
+                ));
+            }
+            None => items.push(item(
                 "rclone",
                 "rclone available",
-                Some(true),
-                format!("{r} {v}; remotes: {}", if remotes.is_empty() { "none".into() } else { remotes.join(", ") }),
-                None,
-            ));
+                Some(false),
+                "not found (optional; native `gdrive` backend needs no rclone)",
+                Some("tier backend use-gdrive --from-rclone <name>  or  brew install rclone".into()),
+            )),
         }
-        None => items.push(item("rclone", "rclone available", Some(false), "not found (needed for Google Drive)", Some("brew install rclone".into()))),
     }
 
     // backend configuration + connectivity
-    let kind = e.cfg.backend.kind.as_str();
     let configured = match kind {
+        "gdrive" => Some(format!("gdrive:{}", e.cfg.backend.gdrive_folder.as_deref().unwrap_or("tierstore"))),
         "rclone" => e.cfg.backend.remote.clone(),
         "local" => e.cfg.backend.path.clone(),
         _ => None,

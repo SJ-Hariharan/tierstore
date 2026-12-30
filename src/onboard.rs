@@ -127,12 +127,23 @@ fn add_claude_hook(before: &str, exe: &str) -> Result<String> {
         if before.trim().is_empty() { json!({}) } else { serde_json::from_str(before).context("~/.claude/settings.json is not valid JSON; fix it first")? };
     let obj = root.as_object_mut().context("settings.json root must be an object")?;
     let hooks = obj.entry("hooks").or_insert_with(|| json!({})).as_object_mut().context("settings.json hooks must be an object")?;
-    let arr = hooks.entry("SessionStart").or_insert_with(|| json!([])).as_array_mut().context("hooks.SessionStart must be an array")?;
-    let cmd = format!("{exe} hook session-start");
-    let already = arr.iter().any(|entry| entry["hooks"].as_array().map(|hs| hs.iter().any(|h| h["command"].as_str() == Some(cmd.as_str()))).unwrap_or(false));
-    if !already {
-        arr.push(json!({"hooks": [{"type": "command", "command": cmd}]}));
+
+    let ss_arr = hooks.entry("SessionStart").or_insert_with(|| json!([])).as_array_mut().context("hooks.SessionStart must be an array")?;
+    let ss_cmd = format!("{exe} hook session-start");
+    let has_ss =
+        ss_arr.iter().any(|entry| entry["hooks"].as_array().map(|hs| hs.iter().any(|h| h["command"].as_str() == Some(ss_cmd.as_str()))).unwrap_or(false));
+    if !has_ss {
+        ss_arr.push(json!({"hooks": [{"type": "command", "command": ss_cmd}]}));
     }
+
+    let ptu_arr = hooks.entry("PreToolUse").or_insert_with(|| json!([])).as_array_mut().context("hooks.PreToolUse must be an array")?;
+    let ptu_cmd = format!("{exe} hook pre-tool-use");
+    let has_ptu =
+        ptu_arr.iter().any(|entry| entry["hooks"].as_array().map(|hs| hs.iter().any(|h| h["command"].as_str() == Some(ptu_cmd.as_str()))).unwrap_or(false));
+    if !has_ptu {
+        ptu_arr.push(json!({"matcher": "Read|Edit|Write|MultiEdit|Bash|Glob|Grep", "hooks": [{"type": "command", "command": ptu_cmd}]}));
+    }
+
     Ok(serde_json::to_string_pretty(&root)? + "\n")
 }
 
@@ -141,15 +152,20 @@ fn remove_claude_hook(before: &str, exe: &str) -> Result<String> {
         return Ok(before.to_string());
     }
     let mut root: Value = serde_json::from_str(before).context("~/.claude/settings.json is not valid JSON")?;
-    let cmd = format!("{exe} hook session-start");
-    let is_ours = |h: &Value| h["command"].as_str().map(|c| c == cmd || c.ends_with(" hook session-start")).unwrap_or(false);
-    if let Some(arr) = root.get_mut("hooks").and_then(|h| h.get_mut("SessionStart")).and_then(|s| s.as_array_mut()) {
-        for entry in arr.iter_mut() {
-            if let Some(hs) = entry.get_mut("hooks").and_then(|x| x.as_array_mut()) {
-                hs.retain(|h| !is_ours(h));
+    let ss_cmd = format!("{exe} hook session-start");
+    let ptu_cmd = format!("{exe} hook pre-tool-use");
+    let is_ours = |h: &Value| {
+        h["command"].as_str().map(|c| c == ss_cmd || c == ptu_cmd || c.ends_with(" hook session-start") || c.ends_with(" hook pre-tool-use")).unwrap_or(false)
+    };
+    for hook_name in ["SessionStart", "PreToolUse"] {
+        if let Some(arr) = root.get_mut("hooks").and_then(|h| h.get_mut(hook_name)).and_then(|s| s.as_array_mut()) {
+            for entry in arr.iter_mut() {
+                if let Some(hs) = entry.get_mut("hooks").and_then(|x| x.as_array_mut()) {
+                    hs.retain(|h| !is_ours(h));
+                }
             }
+            arr.retain(|entry| entry["hooks"].as_array().map(|hs| !hs.is_empty()).unwrap_or(true));
         }
-        arr.retain(|entry| entry["hooks"].as_array().map(|hs| !hs.is_empty()).unwrap_or(true));
     }
     Ok(serde_json::to_string_pretty(&root)? + "\n")
 }

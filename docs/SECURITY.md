@@ -24,7 +24,8 @@ rclone holds. Your agents' configuration matters too.
 | Agent config changes | `tier integrate` shows a diff and writes only with `--apply`: backup first (0600), atomic replace, refused if the file changed since it was read, and a semantic check that nothing outside the `tierstore` entry changed. Tokens are masked in every diff and log. |
 | Local web attacks (DNS rebinding, CSRF) | Binds to 127.0.0.1 only. The Host header must be `127.0.0.1`/`localhost`. A bearer token from `<data>/ui.token` (0600) is required. Mutations require `Content-Type: application/json`. A strict CSP is set, and there are no external resources. |
 | Cloud deletion | tierstore never deletes cloud objects automatically. It deletes only its own unverified `staging/` uploads. |
-| Credential exposure | tierstore stores no cloud credentials, because rclone owns them. rclone stderr is redacted before it is logged. With `scope=drive.file`, rclone can see only files it created. |
+| Credential exposure | Native Google Drive stores OAuth credentials in `<data>/gdrive_auth.json` at mode `0600` (atomic write, locked silent refresh, `drive.file` scope limiting access strictly to Tierstore-created files); `setup::redact` scrubs token/secret fields before logging or surfacing errors. Legacy `rclone` stores its own credentials and stderr is redacted. |
+| Transparent `PreToolUse` hook containment | Only absolute paths matching an explicitly configured managed root trigger hydration; non-managed paths exit immediately with `{}`. Auto-hydration respects `mcp.allow_restore`, verifies BLAKE3 before placement, never overwrites conflicting files, and never executes shell commands for cleaned reproducibles (injects rebuild recipe text only). |
 
 ## Not defended against
 

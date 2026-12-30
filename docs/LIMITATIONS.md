@@ -48,10 +48,8 @@
   person-only commands refuse to run inside a Claude Code or Codex shell, but that is a guard against a
   well-meaning agent, not a boundary against a hostile one. Use the client's own permission rules (e.g.
   deny `Bash(tier approve:*)`) if you need more.
-- **No transparent hydration.** Evicted files are gone from Finder. An agent finds them by original
-  path (`path_state`, `ensure_local`, `tier where`); a person uses `tier restore`/`tier undo`. There are no
-  placeholders or File Provider extension (it needs a signed, privileged extension).
-- **Whole-file transfers.** An interrupted upload or download restarts from zero. There is no byte-level resume.
+- **No transparent Finder / File Provider hydration.** Evicted files are gone from Finder (macOS File Provider requires a signed/notarized Apple Developer extension, and `mount_nfs` requires `sudo`). When the Claude Code `PreToolUse` hook is enabled (`tier integrate claude-code --apply --hook`), agent tool calls targeting quarantined/evicted managed paths hydrate transparently before execution; otherwise agents call `ensure_local` and people use `tier restore`/`tier undo`.
+- **Resumable uploads require `GDriveBackend`.** The native Google Drive API v3 backend supports 8 MiB resumable chunks with `308 Resume Incomplete` offset continuation persisted in `transfers.resume_uri`. Legacy `rclone` transfers restart from byte zero on interruption.
 - **Files only.** Directories are archived as their files, and a restore recreates parent dirs but not their
   metadata. Extended attributes, ACLs, resource forks and Finder tags are **not** preserved. Mode
   and mtime are.

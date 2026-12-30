@@ -28,8 +28,12 @@ tierstore (lib)
  ├─ alerts      deduplicated operational alerts (cloud_auth, cloud_quota, pressure) + macOS notify
  ├─ plan        dry-run optimisation plan
  ├─ hash        single-pass BLAKE3 (content id) + MD5 (Drive-native checksum)
- ├─ backend     Backend trait; LocalBackend (dir / external disk); RcloneBackend (Drive etc.)
- ├─ archive     archive state machine, verification, manifests, eviction, quarantine
+ ├─ compress    smart Zstd compression (magic bytes + 64 KiB trial, keeps <92% ratio)
+ ├─ chunks      FastCDC v2020 content-defined chunking (1/4/8 MiB) & cross-file dedup
+ ├─ inspect     zero-LLM content digests (GGUF, Safetensors, CSV/TSV/JSONL/Parquet, MD, projects)
+ ├─ memory      unified SQLite FTS5 BM25 memory + digests + artifacts + reproducibles + MEMORY.md
+ ├─ backend     Backend trait; GDriveBackend (native Drive API v3); LocalBackend; legacy rclone
+ ├─ archive     archive state machine, verification, manifests (v1/v2), eviction, quarantine
  ├─ restore     verified, atomic, no-clobber restore; single-flight across processes
  ├─ transfer    persistent queue, workers, retry/backoff, pause/cancel, bandwidth limit
  ├─ policy      auto rules, budgets, pressure eviction with hysteresis
@@ -40,9 +44,10 @@ tierstore (lib)
 ## Remote layout (per backend root, e.g. `gdrive:tierstore`)
 
 ```
-objects/<b3[0..2]>/<b3>          content-addressed file bytes (whole-file dedup)
-staging/<transfer-uuid>          uploads land here, are verified, then moved to objects/
-manifests/<artifact-uuid>.json   one per archived artifact version (self-describing)
+objects/<b3[0..2]>/<b3>          content-addressed file bytes (raw or zstd, whole-file dedup)
+chunks/<cid[0..2]>/<cid>         FastCDC content-defined chunks (files ≥ 32 MiB, optional zstd)
+staging/<transfer-uuid>          uploads land here, are verified, then moved to objects/ or chunks/
+manifests/<artifact-uuid>.json   one per archived artifact version (v1 raw / v2 compression + chunks)
 bundles/<bundle-id>.json         bundle manifest: members with offset, length and BLAKE3; the pack
                                  itself is an ordinary objects/<b3> entry, members restored by ranged read
 VERSION                          layout version

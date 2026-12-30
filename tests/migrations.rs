@@ -134,3 +134,38 @@ fn migrates_v2_database_to_v3() {
         assert_eq!(n, 1, "table {t}");
     }
 }
+
+#[test]
+fn migrates_v3_database_to_v4() {
+    let d = tempfile::tempdir().unwrap();
+    let p = fixture_copy(d.path());
+    {
+        let c = Connection::open(&p).unwrap();
+        c.execute_batch(
+            "ALTER TABLE files ADD COLUMN atime INTEGER;
+             ALTER TABLE artifacts ADD COLUMN bundle_id TEXT;
+             ALTER TABLE artifacts ADD COLUMN bundle_offset INTEGER;
+             ALTER TABLE artifacts ADD COLUMN restore_count INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE artifacts ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'normal';
+             CREATE TABLE IF NOT EXISTS bundles (id TEXT PRIMARY KEY, content_id TEXT, md5 TEXT, size INTEGER NOT NULL DEFAULT 0, members INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, manifest_key TEXT, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL, note TEXT, created_at INTEGER NOT NULL, revoked_at INTEGER, last_seen_at INTEGER);
+             CREATE TABLE IF NOT EXISTS proposals (id TEXT PRIMARY KEY, agent TEXT NOT NULL, action TEXT NOT NULL, items TEXT NOT NULL, bytes INTEGER NOT NULL, risk TEXT NOT NULL, reason TEXT, state TEXT NOT NULL, rule TEXT, decided_by TEXT, decided_at INTEGER, result TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS reproducibles (id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, category TEXT NOT NULL, recipe TEXT NOT NULL, recipe_argv TEXT NOT NULL DEFAULT '[]', workdir TEXT, inputs TEXT NOT NULL DEFAULT '[]', regen_cost_secs INTEGER NOT NULL DEFAULT 60, size INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'present', cleanup_id TEXT, verified_inputs_hash TEXT, source TEXT NOT NULL, note TEXT, last_cleaned_at INTEGER, last_regenerated_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS annotations (id TEXT PRIMARY KEY, target_type TEXT NOT NULL, target_path TEXT NOT NULL, importance TEXT, sensitivity TEXT, provenance TEXT, summary TEXT, dependencies TEXT NOT NULL DEFAULT '[]', tags TEXT NOT NULL DEFAULT '[]', actor TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(target_type, target_path));
+             CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, kind TEXT NOT NULL, severity TEXT NOT NULL, message TEXT NOT NULL, next_action TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, resolved_at INTEGER);
+             UPDATE kv SET value='3' WHERE key='schema_version';",
+        )
+        .unwrap();
+    }
+    let before = counts(&Connection::open(&p).unwrap());
+    let c = tierstore::db::open(&p).unwrap();
+    assert_eq!(tierstore::db::version(&c).unwrap(), 4);
+    assert_eq!(counts(&c), before);
+    assert!(d.path().join("state.db.v3.bak").exists(), "v3 backup missing");
+    for t in ["drive_nodes", "chunks", "digests", "memories", "search_fts"] {
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1", [t], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "table {t}");
+    }
+    c.execute("UPDATE objects SET compression='none', stored_size=0", []).unwrap();
+    c.execute("UPDATE transfers SET resume_uri=NULL", []).unwrap();
+}

@@ -92,6 +92,17 @@ pub fn run(opts: Options) -> Result<()> {
     let mut last_auto = Instant::now() - Duration::from_secs(3600);
     let mut last_reconcile = Instant::now();
     let mut last_cloud_probe = Instant::now();
+    let mut last_cloud_refresh = Instant::now() - Duration::from_secs(300);
+    // Warm cloud status cache asynchronously on startup without delaying daemon readiness.
+    {
+        let s = shared.clone();
+        std::thread::spawn(move || {
+            let e = current(&s);
+            if e.backend.is_some() {
+                let _ = crate::status::refresh_cloud_status(&e);
+            }
+        });
+    }
     while !STOP.load(Ordering::Relaxed) {
         sleep_interruptible(Duration::from_secs(30));
         if STOP.load(Ordering::Relaxed) {
@@ -128,6 +139,14 @@ pub fn run(opts: Options) -> Result<()> {
         if crate::transfer::is_cloud_blocked(&e) && last_cloud_probe.elapsed() >= Duration::from_secs(600) {
             last_cloud_probe = Instant::now();
             let _ = crate::transfer::probe_and_clear_cloud_block(&e);
+        }
+        if e.backend.is_some() && last_cloud_refresh.elapsed() >= Duration::from_secs(300) {
+            last_cloud_refresh = Instant::now();
+            let s_bg = shared.clone();
+            std::thread::spawn(move || {
+                let eb = current(&s_bg);
+                let _ = crate::status::refresh_cloud_status(&eb);
+            });
         }
         if e.cfg.automation.enabled && last_auto.elapsed() >= Duration::from_secs(600) {
             last_auto = Instant::now();

@@ -1,5 +1,6 @@
 //! Storage backends. Providers declare their real capabilities; nothing is assumed.
 
+pub mod gdrive;
 pub mod httpc;
 pub mod local;
 pub mod rcd;
@@ -114,6 +115,13 @@ pub trait Backend: Send + Sync {
     /// Reachability and authentication check.
     fn check(&self) -> Result<()>;
     fn put_file(&self, src: &Path, key: &str, ctl: &Ctl) -> Result<()>;
+    /// Upload with optional resumable session URI persistence. Backends without byte-resume
+    /// fall back to `put_file`.
+    fn put_file_resumable(&self, src: &Path, key: &str, _existing_uri: Option<&str>, _on_uri: &(dyn Fn(Option<&str>) + Sync), ctl: &Ctl) -> Result<RemoteStat> {
+        self.put_file(src, key, ctl)?;
+        let size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+        Ok(RemoteStat { size, md5: None, id: None })
+    }
     /// Stream the object into `dst` (an already-created exclusive temp file). Returns bytes written.
     /// The BLAKE3 of the streamed bytes is returned too so callers verify without re-reading.
     fn get_file(&self, key: &str, dst: &mut File, ctl: &Ctl) -> Result<(String, u64)>;
@@ -148,9 +156,15 @@ pub fn staging_key(transfer_id: &str) -> String {
 /// Build the configured backend. Returns None when kind = "none". `run_dir` holds the rclone rc
 /// socket (0700); the bandwidth limits (KiB/s, 0 = off) apply to the whole rc server.
 pub fn from_config(c: &crate::config::BackendConfig, run_dir: &Path, up_kbps: u64, down_kbps: u64) -> Result<Option<Box<dyn Backend>>> {
+    let data_dir = run_dir.parent().unwrap_or(run_dir);
     match c.kind.as_str() {
         "none" => Ok(None),
         "local" => Ok(Some(Box::new(local::LocalBackend::new(Path::new(c.path.as_deref().unwrap_or("")), local::Faults::from_env())?))),
+        "gdrive" => {
+            let folder = c.gdrive_folder.as_deref().unwrap_or("tierstore");
+            let opts = gdrive::GDriveOptions::production(folder, data_dir, c.gdrive_auth_path.as_deref());
+            Ok(Some(Box::new(gdrive::GDriveBackend::new(opts)?)))
+        }
         "rclone" if c.rcd => Ok(Some(Box::new(rcd::RcdBackend::new(c, run_dir, up_kbps, down_kbps)?))),
         "rclone" => Ok(Some(Box::new(rclone::RcloneBackend::new(c)?))),
         k => anyhow::bail!("unknown backend {k}"),

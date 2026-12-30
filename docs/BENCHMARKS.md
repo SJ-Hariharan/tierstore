@@ -171,3 +171,10 @@ fsync, hashing and SQLite work; on Drive, bundles matter far more than this.
 | `ensure_local` restore latency & throughput (8 MiB model, BLAKE3 + SHA256 verified) | `0.144 s` (`55.36 MB/s`) |
 | Safe regeneration roundtrip (`clean` → `reclaim` → cloud input restore → `make` rebuild) | Byte-identical SHA256 output |
 | 60 s autonomous daemon soak (`max RSS`, CPU time) | `18.92 MiB` max RSS, `0:00.14` CPU |
+
+## Tierstore v2.0 Verification — 2026-12-30
+
+- **Rust test suite (`cargo test`)**: **165 passed, 0 failed** (3 ignored: 2 opt-in `scale` tests + 1 live `live_gdrive_v2_benchmark`).
+- **`tests/gdrive_native.rs`** (`tiny_http` in-process Drive API v3 mock): `1.69 s` — verifies 9 MiB resumable upload across `308 Resume Incomplete`, `PATCH` move, `Range` download, `drive_nodes` cache hit (zero extra `list` calls), `401` silent OAuth refresh (`0600`), `429` retry, `403` quota mapping, `staging/` delete guard, and `rclone.conf` import.
+- **`tests/memory_and_hooks.rs`**: `5.22 s` — verifies GGUF/Safetensors/CSV/JSONL/Markdown/project zero-LLM digests, FTS5 BM25 `remember`/`recall`/`forget`, MCP `resources/list` + `resources/read`, `PreToolUse` auto-hydration, smart Zstd compression (`<50%` stored ratio on repetitive logs), FastCDC cross-file chunk dedup (two 11 MiB files sharing 10 MiB prefix), and `tier auto` presets.
+- **Live Google Drive v2 probe (`live_gdrive_v2_benchmark`)**: `GDriveAuth::import_from_rclone_conf` completed in `17.2 ms` (`0600`); TLS refresh probe to `oauth2.googleapis.com/token` returned `HTTP 400 invalid_grant` (existing OAuth grant expired 2026-12-22) and classified cleanly as `ErrKind::Auth` in `0.38 s` with zero leaked secrets. Re-run `cargo test --test gdrive_native live_gdrive_v2_benchmark -- --ignored --nocapture` after re-authorizing OAuth to record live Drive throughput numbers.

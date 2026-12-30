@@ -355,6 +355,16 @@ pub fn relieve_pressure(e: &Engine) -> Result<PressureReport> {
         deficits.push((None, eff.saturating_sub(mb.target_bytes), "managed roots".into()));
     }
     let mut touched = false;
+    // Detect acute disk pressure (< 50% of min_free) on any managed volume.
+    let acute = volumes(e).iter().any(|v| v.avail < v.min_free / 2);
+    if acute && e.cfg.automation.enabled {
+        if let Ok(pr) = archive::purge_due(e, false, true) {
+            if pr.artifacts + pr.cleanups > 0 {
+                e.log("acute_pressure_purge", None, None, serde_json::json!({"artifacts": pr.artifacts, "cleanups": pr.cleanups, "bytes": pr.bytes}));
+                touched = true;
+            }
+        }
+    }
     let ranked = crate::scoring::rank_candidates(e, None, 500)?;
     let same_dev = |p: &str, dev: Option<u64>| -> bool {
         match dev {
@@ -378,6 +388,38 @@ pub fn relieve_pressure(e: &Engine) -> Result<PressureReport> {
                         touched = true;
                     }
                     Err(err) => e.log("pressure_skip", Some(&c.path), None, serde_json::json!({"reason": format!("{err:#}")})),
+                }
+            }
+            // Under acute pressure, also clean reproducibles idle >= 1 day whose project wasn't touched in the last 24h.
+            if acute && freed < need {
+                let t = now();
+                let extra: Vec<(String, i64)> = {
+                    let db = e.db();
+                    let mut st = db.prepare(
+                        "SELECT r.path, r.size FROM reproducibles r
+                         LEFT JOIN files f ON f.path = r.path
+                         LEFT JOIN projects p ON p.id = f.project_id
+                         WHERE r.state='present' AND r.size > 0
+                           AND COALESCE(f.mtime, r.updated_at) <= ?1
+                           AND COALESCE(p.last_activity, 0) <= ?1
+                         ORDER BY r.size DESC LIMIT 50",
+                    )?;
+                    let v = st.query_map([t - 86_400], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+                    v
+                };
+                for (p, sz) in extra {
+                    if freed >= need {
+                        break;
+                    }
+                    if !same_dev(&p, dev) {
+                        continue;
+                    }
+                    if crate::repro::clean(e, &p).is_ok() {
+                        freed += sz.max(0) as u64;
+                        rep.evicted += 1;
+                        rep.bytes_quarantined += sz.max(0) as u64;
+                        touched = true;
+                    }
                 }
             }
         }
@@ -610,4 +652,164 @@ pub fn release_reservation(e: &Engine, id: &str) -> Result<bool> {
     };
     crate::journal::log(&db, &e.actor, "release_storage", None, None, serde_json::json!({"reservation": id, "released": n > 0}))?;
     Ok(n > 0)
+}
+
+/// Apply an autonomous 3-zone storage preset (`balanced`, `aggressive`, `conservative`, or `off`).
+/// Preserves user-defined approval rules whose names do not start with `"auto-"`.
+pub fn apply_auto_preset(e: &mut Engine, mode: &str) -> Result<serde_json::Value> {
+    use crate::config::ApprovalRule;
+    let mut cfg = e.cfg.clone();
+    // Preserve custom user rules while replacing preset auto-* rules idempotently.
+    cfg.approvals.rules.retain(|r| !r.name.starts_with("auto-"));
+
+    let auto_rules: Vec<ApprovalRule> = match mode {
+        "balanced" => {
+            cfg.automation.enabled = true;
+            cfg.automation.pressure_eviction = true;
+            cfg.automation.archive_cold_when_over_budget = true;
+            cfg.automation.auto_clean_reproducible = true;
+            cfg.automation.min_grace_hours = 24;
+            cfg.archive.quarantine_hours = 24;
+            cfg.archive.inactive_days = 14;
+            cfg.archive.clean_inactive_days = 7;
+            cfg.mcp.allow_archive = true;
+            cfg.mcp.allow_restore = true;
+            cfg.mcp.allow_regenerate = true;
+            vec![
+                ApprovalRule {
+                    name: "auto-clean-reproducible".into(),
+                    action: "clean".into(),
+                    globs: vec![],
+                    categories: vec![],
+                    min_idle_days: 7,
+                    max_files: 0,
+                    max_bytes: 0,
+                    agents: vec![],
+                },
+                ApprovalRule {
+                    name: "auto-archive-cold".into(),
+                    action: "archive".into(),
+                    globs: vec![],
+                    categories: vec![],
+                    min_idle_days: 14,
+                    max_files: 0,
+                    max_bytes: 0,
+                    agents: vec![],
+                },
+                ApprovalRule {
+                    name: "auto-evict-cold-media-models".into(),
+                    action: "archive_evict".into(),
+                    globs: vec![],
+                    categories: vec!["model_weights".into(), "dataset".into(), "archive".into(), "media".into(), "installer".into()],
+                    min_idle_days: 14,
+                    max_files: 0,
+                    max_bytes: 50u64 << 30,
+                    agents: vec![],
+                },
+            ]
+        }
+        "aggressive" => {
+            cfg.automation.enabled = true;
+            cfg.automation.pressure_eviction = true;
+            cfg.automation.archive_cold_when_over_budget = true;
+            cfg.automation.auto_clean_reproducible = true;
+            cfg.automation.min_grace_hours = 6;
+            cfg.archive.quarantine_hours = 6;
+            cfg.archive.inactive_days = 7;
+            cfg.archive.clean_inactive_days = 3;
+            cfg.mcp.allow_archive = true;
+            cfg.mcp.allow_restore = true;
+            cfg.mcp.allow_regenerate = true;
+            vec![
+                ApprovalRule {
+                    name: "auto-clean-reproducible".into(),
+                    action: "clean".into(),
+                    globs: vec![],
+                    categories: vec![],
+                    min_idle_days: 3,
+                    max_files: 0,
+                    max_bytes: 0,
+                    agents: vec![],
+                },
+                ApprovalRule {
+                    name: "auto-archive-cold".into(),
+                    action: "archive".into(),
+                    globs: vec![],
+                    categories: vec![],
+                    min_idle_days: 7,
+                    max_files: 0,
+                    max_bytes: 0,
+                    agents: vec![],
+                },
+                ApprovalRule {
+                    name: "auto-evict-cold-media-models".into(),
+                    action: "archive_evict".into(),
+                    globs: vec![],
+                    categories: vec!["model_weights".into(), "dataset".into(), "archive".into(), "media".into(), "installer".into()],
+                    min_idle_days: 7,
+                    max_files: 0,
+                    max_bytes: 100u64 << 30,
+                    agents: vec![],
+                },
+            ]
+        }
+        "conservative" => {
+            cfg.automation.enabled = true;
+            cfg.automation.pressure_eviction = true;
+            cfg.automation.archive_cold_when_over_budget = false;
+            cfg.automation.auto_clean_reproducible = true;
+            cfg.automation.min_grace_hours = 72;
+            cfg.archive.quarantine_hours = 72;
+            cfg.archive.inactive_days = 30;
+            cfg.archive.clean_inactive_days = 14;
+            cfg.mcp.allow_archive = true;
+            cfg.mcp.allow_restore = true;
+            cfg.mcp.allow_regenerate = false;
+            vec![
+                ApprovalRule {
+                    name: "auto-clean-reproducible".into(),
+                    action: "clean".into(),
+                    globs: vec![],
+                    categories: vec![],
+                    min_idle_days: 14,
+                    max_files: 0,
+                    max_bytes: 0,
+                    agents: vec![],
+                },
+                ApprovalRule {
+                    name: "auto-archive-cold".into(),
+                    action: "archive".into(),
+                    globs: vec![],
+                    categories: vec![],
+                    min_idle_days: 30,
+                    max_files: 0,
+                    max_bytes: 0,
+                    agents: vec![],
+                },
+            ]
+        }
+        "off" => {
+            cfg.automation.enabled = false;
+            cfg.automation.pressure_eviction = false;
+            cfg.automation.archive_cold_when_over_budget = false;
+            cfg.automation.auto_clean_reproducible = false;
+            vec![]
+        }
+        other => anyhow::bail!("unknown auto preset {other:?} (expected balanced | aggressive | conservative | off)"),
+    };
+
+    let installed_names: Vec<String> = auto_rules.iter().map(|r| r.name.clone()).collect();
+    cfg.approvals.rules.extend(auto_rules);
+    e.set_config(cfg)?;
+    let _ = crate::journal::log(&e.db(), &e.actor, "auto_preset", None, None, serde_json::json!({"mode": mode, "auto_rules": installed_names}));
+    Ok(serde_json::json!({
+        "mode": mode,
+        "enabled": e.cfg.automation.enabled,
+        "pressure_eviction": e.cfg.automation.pressure_eviction,
+        "archive_cold_when_over_budget": e.cfg.automation.archive_cold_when_over_budget,
+        "auto_clean_reproducible": e.cfg.automation.auto_clean_reproducible,
+        "min_grace_hours": e.cfg.automation.min_grace_hours,
+        "quarantine_hours": e.cfg.archive.quarantine_hours,
+        "auto_rules": installed_names,
+    }))
 }

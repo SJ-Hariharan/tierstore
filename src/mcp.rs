@@ -188,7 +188,7 @@ fn handle(srv: &mut Server, msg: &Value) -> Option<Value> {
         "server/discover" => Ok(json!({
             "resultType": "complete",
             "supportedVersions": [MODERN],
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {}, "resources": {}},
             "_meta": {"io.modelcontextprotocol/serverInfo": server_info()},
             "instructions": INSTRUCTIONS,
             // Required on cacheable results since 2026-07-28 (strict clients such as rmcp/Codex
@@ -202,9 +202,30 @@ fn handle(srv: &mut Server, msg: &Value) -> Option<Value> {
             if let Some(n) = params.get("clientInfo").and_then(|c| c.get("name")).and_then(|n| n.as_str()) {
                 srv.client = n.to_string();
             }
-            Ok(json!({"protocolVersion": ver, "capabilities": {"tools": {"listChanged": false}}, "serverInfo": server_info(), "instructions": INSTRUCTIONS}))
+            Ok(
+                json!({"protocolVersion": ver, "capabilities": {"tools": {"listChanged": false}, "resources": {"listChanged": false}}, "serverInfo": server_info(), "instructions": INSTRUCTIONS}),
+            )
         }
         "ping" => Ok(json!({"resultType": "complete"})),
+        "resources/list" => Ok(json!({
+            "resultType": "complete",
+            "resources": [
+                {"uri": "tierstore://workspace", "name": "Workspace Storage Summary", "description": "Compact summary of local/cloud tiers, automation mode, offloaded artifacts, and memory counts.", "mimeType": "text/plain"},
+                {"uri": "tierstore://memory", "name": "Agent Memory Index", "description": "Recent and pinned cross-agent memories (facts, decisions, lineage, notes).", "mimeType": "application/json"},
+                {"uri": "tierstore://projects", "name": "Projects Index", "description": "Detected projects with sizes, regenerable bytes, and git safety states.", "mimeType": "application/json"},
+            ]
+        })),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+            let res = srv.engine().and_then(|(e, ident)| {
+                ident.require("read")?;
+                read_resource(&e, uri)
+            });
+            match res {
+                Ok(v) => Ok(v),
+                Err(e) => return Some(err_resp(id, -32602, &format!("{e:#}"), None)),
+            }
+        }
         "tools/list" => Ok(json!({"resultType": "complete", "tools": tool_list(), "ttlMs": CACHE_TTL_MS, "cacheScope": "public"})),
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -308,6 +329,8 @@ pub fn annotations(name: &str) -> Value {
         "optimize_project",
         "list_reproducibles",
         "storage_history",
+        "recall",
+        "inspect_artifact",
     ];
     const IDEMPOTENT: &[&str] = &[
         "project_preflight",
@@ -323,6 +346,8 @@ pub fn annotations(name: &str) -> Value {
         "annotate_path",
         "register_reproducible",
         "regenerate_artifact",
+        "remember",
+        "forget",
     ];
     if READ_ONLY.contains(&name) {
         return json!({"readOnlyHint": true, "openWorldHint": false});
@@ -602,5 +627,35 @@ fn call_tool_as(e: &Arc<Engine>, ident: &crate::access::Identity, leases: &Arc<M
         }
         "storage_policy_status" => Ok(serde_json::to_value(crate::policy::status(e)?)?),
         _ => bail!("unknown tool"),
+    }
+}
+
+fn read_resource(e: &Engine, uri: &str) -> Result<Value> {
+    match uri {
+        "tierstore://workspace" => {
+            let text = crate::memory::compact_workspace_summary(e, None)?;
+            Ok(json!({"contents": [{"uri": uri, "mimeType": "text/plain", "text": text}]}))
+        }
+        "tierstore://memory" => {
+            let mems = crate::memory::list_memories(e, None, 50)?;
+            Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string_pretty(&mems)?}]}))
+        }
+        "tierstore://projects" => {
+            let db = e.db();
+            let mut st = db.prepare("SELECT path, kind, size, regenerable_bytes, last_activity FROM projects ORDER BY size DESC LIMIT 100")?;
+            let rows: Vec<Value> = st
+                .query_map([], |r| {
+                    Ok(json!({
+                        "path": r.get::<_, String>(0)?,
+                        "kind": r.get::<_, String>(1)?,
+                        "size": r.get::<_, i64>(2)?,
+                        "regenerable_bytes": r.get::<_, i64>(3)?,
+                        "last_activity": r.get::<_, i64>(4)?,
+                    }))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string_pretty(&rows)?}]}))
+        }
+        _ => bail!("unknown resource URI: {uri}"),
     }
 }
