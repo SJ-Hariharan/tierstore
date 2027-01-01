@@ -189,7 +189,7 @@ Restore them later with a fresh install and `tier recover --rebuild`. Or read th
 `manifests/<id>.json` names each file's original path and its `objects/<xx>/<blake3>` key.
 Quarantined files are kept in `<root>/.tierstore/quarantine/` until purged. Restore them before
 uninstalling.
-
+(note to self ,still under beta, im using it end-end and facing no problem, human-needed for audit before deletion.)
 ## Docs
 
 [MCP tools](docs/MCP.md) · [Agent instructions](docs/AGENTS.md) · [Architecture](docs/ARCHITECTURE.md) ·
